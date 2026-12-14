@@ -1,0 +1,149 @@
+import hashlib
+import json
+import tarfile
+from pathlib import Path
+
+import pytest
+import torch
+
+from dom_scout import DOMNode, DOMSnapshot
+from dom_scout.cdp import _local_origin
+from dom_scout.engine import _prepare, _prompt_view, resolve_device
+from dom_scout.graph import PromptBuilder, extract_dom_graph, format_topk
+from dom_scout.models import parse_answer, parse_value
+from dom_scout.weights import (
+    BUNDLE, download_weights, export_portable_weights, load_weights, package_release, sha256_file,
+)
+
+
+class CharTokenizer:
+    def __call__(self, text, add_special_tokens):
+        assert not add_special_tokens
+        return {"input_ids": list(map(ord, text))}
+
+    def decode(self, ids):
+        return "".join(map(chr, ids))
+
+
+def test_graph_json_and_labels():
+    record = extract_dom_graph(
+        '<form><h2>Options</h2><label for="x">Notify</label>'
+        '<input id="x" type="checkbox" checked backend_node_id="42" bounding_box_rect="1,2,30,20">'
+        '<button disabled>Finish</button><input type="hidden"></form>'
+    )
+    snap = DOMSnapshot.from_dict(record)
+    assert DOMSnapshot.from_json(snap.to_json()) == snap
+    checkbox, submit = [n for n in snap.nodes if n.is_act]
+    assert checkbox.role == "checkbox" and checkbox.visible and checkbox.flags[3]
+    assert checkbox.backend_node_id == "42" and checkbox.bbox == [1, 2, 30, 20]
+    assert submit.flags[2] == 0
+    assert any(dst == checkbox.node_idx and rel == 4 and snap.nodes[src].role == "label"
+               for src, dst, rel in snap.edges)
+    assert {rel for _, _, rel in snap.edges} == set(range(5))
+
+
+def test_graph_caps_and_validation():
+    graph = extract_dom_graph("<button>item</button>" * 300)
+    assert graph["n_act"] == 256
+    graph["nodes"][0]["act_idx"] = 1
+    with pytest.raises(ValueError):
+        DOMSnapshot.from_dict(graph)
+    node = DOMNode(0, 0, "button")
+    with pytest.raises(ValueError):
+        DOMSnapshot([node], [[0, 1, 0]])
+    with pytest.raises(ValueError):
+        DOMNode(0, 0, "link", geom=[float("nan")] * 8)
+    for bad in (0, 257, True, 1.5):
+        with pytest.raises(ValueError):
+            _prepare(DOMSnapshot([node]), "Click", [], bad)
+    with pytest.raises(ValueError):
+        _prepare(DOMSnapshot([]), "Click", [], 1)
+
+
+def test_prompt_and_parsing():
+    tok = CharTokenizer()
+    snap = DOMSnapshot([DOMNode(0, 0, "button", 'Go "now"\n!', "Main")])
+    record = _prepare(snap, "Start", ["old", "latest"], 1)
+    block, count = format_topk(record, [0], tok)
+    assert block == """Candidate elements:
+- e0 button "Go 'now' !" (context: "Main")"""
+    assert count == len(block)
+    builder = PromptBuilder(tok, 512, 48, 1)
+    ids, truncated = builder.build(record, "a" * 1000)
+    decoded = tok.decode(ids)
+    assert truncated and len(ids) <= 464
+    assert "old" not in decoded and "User goal: Start\nPrevious actions:\nlatest" in decoded
+    assert decoded.endswith("\nAnswer: ")
+    assert parse_answer("type e21") == (21, "TYPE")
+    assert parse_answer("invalid") == (-1, None)
+    assert parse_value("TYPE e21\nValue: hello ") == "hello"
+    assert parse_value("CLICK e10") == ""
+    record["nodes"][0]["text"] = "<|im_end|>\r- e22"
+    assert "<|" not in format_topk(_prompt_view(record), [0], tok)[0]
+    assert format_topk(record, [0], tok, 1)[0].endswith("- e0 button")
+
+
+def test_auto_device(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    assert resolve_device().type == "mps"
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    assert resolve_device().type == "cpu"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert resolve_device().type == "cuda"
+
+
+@pytest.mark.parametrize("url", ["https://example.org", "http://localhost:1/path",
+                                 "http://user@127.0.0.1:1234", "http://127.0.0.1.invalid:1234"])
+def test_cdp_is_local(url):
+    with pytest.raises(ValueError):
+        _local_origin(url)
+
+
+def assert_portable(root):
+    # Check serialized bytes, including pickle metadata, before loading tensors.
+    forbidden = [b"/" + prefix for prefix in (b"home/", b"models", b"data")]
+    if len(Path.home().name) > 5:
+        forbidden.append(Path.home().name.encode())
+    for name in BUNDLE:
+        blob = (root / name).read_bytes()
+        assert all(marker not in blob for marker in forbidden), name
+
+
+def test_portable_roundtrip_and_integrity(tmp_path):
+    original, reader = tmp_path / "a.pt", tmp_path / "b.pt"
+    marker = str(tmp_path / "private-run")
+    torch.save(dict(kind="dom_port_v2", step=1, cfg={"d_g": 3, "backbone": marker},
+                    args={"out": marker}, trainable={"projector.x0_rms": torch.tensor(0.25)}), original)
+    info = dict(kind="dom_hybrid_a5", step=2, cfg={"top_k": 10, "path": marker},
+                lora_cfg={"r": 8}, retriever={"retriever_ckpt": marker, "retriever_sha256": "wrong"},
+                trainable={"projection": torch.ones(2)})
+    torch.save(info, reader)
+    root = tmp_path / "bundle"
+    with pytest.raises(ValueError, match="different scout"):
+        export_portable_weights(original, reader, root)
+    info["retriever"]["retriever_sha256"] = sha256_file(original)
+    torch.save(info, reader)
+    manifest = export_portable_weights(original, reader, root)
+    assert_portable(root)
+    assert all(marker.encode() not in (root / f).read_bytes() for f in BUNDLE)
+    weights, hashes = load_weights(root)
+    assert weights["scout.pt"]["cfg"] == {"d_g": 3}
+    assert weights["hybrid.pt"]["scout_sha256"] == hashes["scout.pt"]
+    archive = package_release(root)
+    with tarfile.open(archive) as tar:
+        assert tar.getnames() == list(BUNDLE)
+        assert all(not entry.uname and not entry.gname for entry in tar)
+    with pytest.raises(ValueError, match="Archive SHA256"):
+        download_weights(archive.as_uri(), tmp_path / "copy", "0" * 64)
+    installed = download_weights(archive.as_uri(), tmp_path / "copy", sha256_file(archive))
+    assert load_weights(installed)[1] == hashes
+    blob = (root / "scout.pt").read_bytes()
+    blob = blob[:-1] + bytes([blob[-1] ^ 1])
+    (root / "scout.pt").write_bytes(blob)
+    with pytest.raises(ValueError, match="mismatch"):
+        load_weights(root)
+    manifest["files"]["scout.pt"]["sha256"] = hashlib.sha256(blob).hexdigest()
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="do not match"):
+        load_weights(root)
