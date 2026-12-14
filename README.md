@@ -43,7 +43,7 @@ Use `DOMScout("weights")` for ranking alone. A hybrid instance shares backbone s
 | `step(snapshot, goal, action_history=(), top_k=10)` | Predicted action, index, element, backend ID, value, raw text, ranked candidates, document-order IDs, prompt size and timings |
 | `DOMSnapshot.from_dict(obj)` | Validated graph with at most 512 nodes, including at most 256 actionable slots |
 
-Probabilities cover **all** slots. A short list can sum to less than one. The text renderer reduces field lengths to target 256 tokens while retaining all selected IDs. A large K may exceed the budget or leave little label text. The last five history strings enter the prompt.
+Probabilities cover **all** slots. A short list can sum to less than one. The text renderer targets 256 tokens for up to 10 candidates and scales proportionally for larger `top_k` values (up to 4,096 tokens) so labels stay readable while retaining all selected IDs. The last five history strings enter the prompt.
 
 ### Capture a live page
 

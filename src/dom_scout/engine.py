@@ -29,6 +29,12 @@ def _elapsed(start):
     return round((perf_counter() - start) * 1000, 3)
 
 
+def _scaled_budget(count: int, base_budget: int = 256, base_k: int = 10, max_budget: int = 4096) -> int:
+    if count <= base_k:
+        return base_budget
+    return min(max_budget, max(base_budget, int(round(base_budget * count / base_k))))
+
+
 def _prepare(snapshot, goal, action_history, top_k):
     if type(top_k) is not int or not 1 <= top_k <= 256:
         raise ValueError("top_k must be in 1..256")
@@ -100,7 +106,8 @@ class DOMScout:
             ranking = perf_counter()
             candidates, indices = self._rank(record, top_k)
             rank_ms = _elapsed(ranking)
-            text, tokens = format_topk(_prompt_view(record), indices, self.tokenizer)
+            text, tokens = format_topk(_prompt_view(record), indices, self.tokenizer,
+                                       _scaled_budget(len(indices)))
             full = matched_text_tokens(record, self.tokenizer)
         return ShortlistResult(candidates, text, record["n_act"], full, tokens, full / tokens,
                                {"scout_ms": rank_ms, "total_ms": _elapsed(start)})
@@ -120,7 +127,9 @@ class HybridDOMAgent(DOMScout):
             candidates, indices = self._rank(record, top_k)
             rank_ms = _elapsed(ranking)
             reading = perf_counter()
-            text, _ = format_topk(record, indices, self.tokenizer, self.reader.cfg["topk_budget"])
+            budget = _scaled_budget(len(indices), self.reader.cfg["topk_budget"],
+                                    int(self.reader.cfg.get("top_k", 10)))
+            text, _ = format_topk(record, indices, self.tokenizer, budget)
             action, idx, value, raw, tokens = self.reader.predict(record, text, self.tokenizer)
             read_ms = _elapsed(reading)
         element = next((c for c in candidates if c.act_idx == idx), None)

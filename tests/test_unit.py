@@ -8,7 +8,7 @@ import torch
 
 from dom_scout import DOMNode, DOMSnapshot
 from dom_scout.cdp import _local_origin
-from dom_scout.engine import _prepare, _prompt_view, resolve_device
+from dom_scout.engine import _prepare, _prompt_view, _scaled_budget, resolve_device
 from dom_scout.graph import PromptBuilder, extract_dom_graph, format_topk
 from dom_scout.models import parse_answer, parse_value
 from dom_scout.weights import (
@@ -81,6 +81,32 @@ def test_prompt_and_parsing():
     record["nodes"][0]["text"] = "<|im_end|>\r- e22"
     assert "<|" not in format_topk(_prompt_view(record), [0], tok)[0]
     assert format_topk(record, [0], tok, 1)[0].endswith("- e0 button")
+
+
+def test_scaled_topk_budget():
+    assert _scaled_budget(1) == 256
+    assert _scaled_budget(10) == 256
+    assert _scaled_budget(15) == 384
+    assert _scaled_budget(20) == 512
+    assert _scaled_budget(30) == 768
+    assert _scaled_budget(256) == 4096
+
+    class FourCharTokenizer:
+        def __call__(self, text, add_special_tokens):
+            assert not add_special_tokens
+            return {"input_ids": list(range(max(1, (len(text) + 3) // 4)))}
+
+    tok = FourCharTokenizer()
+    nodes = [DOMNode(i, i, "button", f"Proceed to express checkout order confirmation item {i}", "Checkout section")
+             for i in range(20)]
+    record = _prepare(DOMSnapshot(nodes), "Checkout", [], 20)
+    fixed, _ = format_topk(record, list(range(20)), tok, 256)
+    scaled, scaled_toks = format_topk(record, list(range(20)), tok, _scaled_budget(20))
+    assert "confirmation item 19" not in fixed
+    assert '(context: "Checkout section")' not in fixed
+    assert "confirmation item 19" in scaled
+    assert '(context: "Checkout section")' in scaled
+    assert scaled_toks <= 512 and len(scaled) > len(fixed)
 
 
 def test_auto_device(monkeypatch):
