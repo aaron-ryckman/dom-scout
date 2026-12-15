@@ -1,4 +1,4 @@
-"""Thread-safe prediction APIs. Each hybrid engine owns one frozen parameter store."""
+"""Thread-safe prediction APIs sharing one frozen Qwen parameter store per engine."""
 
 from __future__ import annotations
 
@@ -9,9 +9,13 @@ from time import perf_counter
 import torch
 
 from .graph import act_node_order, format_topk, matched_text_tokens
-from .models import DOMPortScout, HybridTextReader, load_backbone
+from .models import (
+    DOMPortScout, DOMScoutV4, DOMZoomV6, HybridTextReader, MiniLMCrossEncoder, load_backbone,
+)
 from .types import Candidate, DOMSnapshot, ShortlistResult, StepResult
-from .weights import BACKBONE, load_weights
+from .weights import BACKBONE_V2, FORMAT_V2, load_weights, read_manifest
+
+_DEFAULT_TOP_K = object()
 
 
 def resolve_device(device="auto"):
@@ -65,23 +69,70 @@ def _prompt_view(record):
     ])
 
 
+def make_union_indices(page, cross_ranked_bids, top_m, scout_quota):
+    """Reserve the Scout quota, fill from unseen cross hits, then backfill from Scout."""
+    scout = page["scout_ranked"]
+    if not cross_ranked_bids:
+        return scout[:top_m]
+    by_id = {}
+    for i, node in enumerate(page["acts"]):
+        by_id.setdefault(str(node.get("backend_node_id") or f"idx_{i}"), i)
+    cross = [by_id[x["bid"]] for x in cross_ranked_bids if x["bid"] in by_id]
+    return list(dict.fromkeys([*scout[:scout_quota], *cross, *scout[scout_quota:]]))[:top_m]
+
+
+def _ranked(logits):
+    if not torch.isfinite(logits).all():
+        raise RuntimeError("Non-finite ranking scores. Try fp32 precision.")
+    return logits.argsort(descending=True, stable=True).tolist()
+
+
 class DOMScout:
-    """Load A3 once and rank controls from snapshots or equivalent dictionaries."""
+    """Rank controls with the bundle's default pipeline or with Scout alone."""
 
     mode = "scout"
 
-    def __init__(self, weights_dir, backbone=BACKBONE, device="auto", precision=None):
+    def __init__(self, weights_dir, backbone=None, device="auto", precision=None, *,
+                 mode="auto", use_union=False, top_m=None):
+        manifest = read_manifest(weights_dir)
+        self.format = manifest["format"]
+        v2 = self.format == FORMAT_V2
+        if mode == "auto":
+            mode = "zoom" if v2 else self.mode
+        if self.mode == "hybrid":
+            if v2 or mode != "hybrid":
+                raise ValueError("HybridDOMAgent requires a v1 hybrid bundle")
+        elif mode != "scout" and not (v2 and mode == "zoom"):
+            raise ValueError("Expected scout mode, or zoom with a v2 bundle")
+        if type(use_union) is not bool:
+            raise ValueError("use_union must be a boolean")
+        if mode != "zoom" and (use_union or top_m is not None):
+            raise ValueError("Union and top_m require zoom mode")
+        if top_m is not None and (type(top_m) is not int or not 1 <= top_m <= 256):
+            raise ValueError("top_m must be in 1..256")
+        self.mode = mode
+        self.use_union = use_union
+        self.top_m = top_m if top_m is not None else (100 if use_union else 128)
+        self.max_seq_toks = 1536 if self.top_m <= 100 else 1920
         self.device = resolve_device(device)
         precision = precision or ("fp16" if self.device.type == "cuda" else "fp32")
         dtypes = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
         if precision not in dtypes:
             raise ValueError("Expected fp16, bf16 or fp32")
         self._lock = threading.Lock()
-        weights, self.weights_sha256 = load_weights(weights_dir, hybrid=self.mode == "hybrid")
+        weights, self.weights_sha256 = load_weights(
+            weights_dir, hybrid=self.mode == "hybrid", zoom=self.mode == "zoom", cross=use_union
+        )
+        backbone = backbone or manifest.get("backbone_hf_id", BACKBONE_V2)
         hf, self.tokenizer = load_backbone(str(backbone), self.device, dtypes[precision])
-        self.scout = DOMPortScout(hf, weights["scout.pt"])
+        self.scout = (DOMScoutV4 if v2 else DOMPortScout)(hf, weights["scout.pt"])
         if self.mode == "hybrid":
             self.reader = HybridTextReader(hf, weights["hybrid.pt"])
+        elif self.mode == "zoom":
+            self.zoom = DOMZoomV6(hf, weights["zoom.pt"])
+            if use_union:
+                self.cross = MiniLMCrossEncoder(manifest["cross_backbone_hf_id"], weights["cross.pt"],
+                                                self.device, dtypes[precision])
 
     def _rank(self, record, k):
         logits = self.scout.score(record, self.tokenizer)
@@ -98,19 +149,64 @@ class DOMScout:
         ranked = logits.topk(min(k, len(order))).indices.tolist()
         return [candidate(i) for i in ranked], sorted(ranked)
 
-    def shortlist(self, snapshot, goal, top_k=15, action_history=()) -> ShortlistResult:
-        """Return ranked candidates and a compact text view in document order."""
+    def _rank_v2(self, records, top_k):
         start = perf_counter()
-        record = _prepare(snapshot, goal, action_history, top_k)
+        acts, logits = self.scout.score_tiles(records, self.tokenizer)
+        ranked = _ranked(logits)
+        timing = {"scout_ms": _elapsed(start)}
+        # The renderer and live capture handles use a single page-wide index.
+        goal, history = records[0]["goal"], records[0]["action_history"]
+        record = dict(goal=goal, action_history=history, website=records[0]["website"], n_act=len(acts),
+                      nodes=[dict(n, act_idx=i) for i, n in enumerate(acts)])
+        chosen = list(range(len(acts)))
+        if self.mode == "zoom":
+            bids = None
+            if self.use_union:
+                start = perf_counter()
+                cross = self.cross.score(goal, history, acts)
+                bids = [{"bid": str(acts[i]["backend_node_id"] or f"idx_{i}")} for i in _ranked(cross)]
+                timing["cross_ms"] = _elapsed(start)
+            page = {"acts": acts, "scout_ranked": ranked}
+            chosen = make_union_indices(page, bids, self.top_m, self.top_m // 2)
+            start = perf_counter()
+            logits, _ = self.zoom.score(goal, history, [acts[i] for i in chosen], self.tokenizer,
+                                        max_seq_toks=self.max_seq_toks)
+            ranked = _ranked(logits)
+            timing["zoom_ms"] = _elapsed(start)
+        probs = logits.softmax(-1).tolist()
+        candidates = []
+        for local in ranked[:top_k]:
+            idx = chosen[local]
+            node = acts[idx]
+            candidates.append(Candidate(idx, node["backend_node_id"], node["role"], node["text"],
+                                        node["ctx_text"], probs[local], float(logits[local]),
+                                        bool(node["flags"][1]), node["bbox"]))
+        return record, candidates, timing
+
+    def shortlist(self, snapshot, goal, top_k=_DEFAULT_TOP_K, action_history=()) -> ShortlistResult:
+        """Return ranked candidates and compact text in capture order. Defaults to 20 for v2, 15 for v1."""
+        start = perf_counter()
+        v2 = self.format == FORMAT_V2
+        if top_k is _DEFAULT_TOP_K:
+            top_k = 20 if v2 else 15
+        snapshots = snapshot if v2 and isinstance(snapshot, list) else [snapshot]
+        if not snapshots:
+            raise ValueError("Expected at least one tile")
+        records = [_prepare(s, goal, action_history, top_k) for s in snapshots]
         with self._lock:
-            ranking = perf_counter()
-            candidates, indices = self._rank(record, top_k)
-            rank_ms = _elapsed(ranking)
+            if v2:
+                record, candidates, timing = self._rank_v2(records, top_k)
+                indices = sorted(c.act_idx for c in candidates)
+            else:
+                record = records[0]
+                ranking = perf_counter()
+                candidates, indices = self._rank(record, top_k)
+                timing = {"scout_ms": _elapsed(ranking)}
             text, tokens = format_topk(_prompt_view(record), indices, self.tokenizer,
                                        _scaled_budget(len(indices)))
-            full = matched_text_tokens(record, self.tokenizer)
+            full = matched_text_tokens(record, self.tokenizer, allow_overflow=v2)
         return ShortlistResult(candidates, text, record["n_act"], full, tokens, full / tokens,
-                               {"scout_ms": rank_ms, "total_ms": _elapsed(start)})
+                               {**timing, "total_ms": _elapsed(start)})
 
 
 class HybridDOMAgent(DOMScout):

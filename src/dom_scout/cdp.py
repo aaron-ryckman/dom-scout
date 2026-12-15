@@ -12,14 +12,14 @@ from contextlib import closing
 from http.client import HTTPConnection, HTTPException
 from urllib.parse import urlsplit
 
-from .graph import DEFAULT_MAX_ACT, MAX_NODES, _extract_graph, _Page
+from .graph import DEFAULT_MAX_ACT, MAX_NODES, _extract_graph, _extract_tiles, _Page
 from .types import DOMSnapshot
 
 
 # Live properties override the original HTML. Pass only attributes the model
 # reads and keep element references in a JSHandle, outside the serialized graph.
 _WALK_JS = r"""
-() => {
+(tiled) => {
   const skipTags = new Set(['script','style','noscript','template','head','title']);
   const textTypes = new Set(['text','search','email','url','tel','number','date',
                              'datetime-local','month','week','time','color','']);
@@ -29,6 +29,7 @@ _WALK_JS = r"""
     'aria-disabled','aria-checked','aria-selected','aria-expanded','aria-required',
     'aria_disabled','aria_checked','aria_selected','aria_expanded','aria_required'
   ]);
+  if (tiled) fields.add('class');
   const sx = window.scrollX, sy = window.scrollY;
   const els = [], refs = [], chunks = [];
   function walk(el, parent, depth, skip) {
@@ -80,22 +81,37 @@ def extract_from_page(page, max_act: int = DEFAULT_MAX_ACT, max_nodes: int = MAX
     The returned text can include form contents. Treat snapshots as private,
     untrusted data. Each capture replaces the handles used by execute_action.
     """
+    return _capture(page, lambda tree: [_extract_graph(tree, max_act, max_nodes)], tiled=False)[0]
+
+
+def extract_tiled_from_page(page, tile_size: int = DEFAULT_MAX_ACT, max_tiles: int = 6) -> list[DOMSnapshot]:
+    """Build disjoint action tiles from a single walk of a synchronous Playwright page.
+
+    For execute_action use the shortlist's global act_idx, counting across tiles
+    in capture order. Each tile's own action indices start at zero.
+    """
+    return _capture(page, lambda tree: _extract_tiles(tree, tile_size, max_tiles), tiled=True)
+
+
+def _capture(page, build_graphs, *, tiled: bool) -> list[DOMSnapshot]:
     old = getattr(page, "_dom_scout_targets", None)
     if old is not None:
         page._dom_scout_targets = None
         old.dispose()
 
-    capture = page.evaluate_handle(_WALK_JS)
+    capture = page.evaluate_handle(_WALK_JS, tiled)
     try:
         walk = json.loads(capture.evaluate("capture => capture.data"))
-        record = _extract_graph(_Page.from_walk(walk), max_act, max_nodes)
-        record.update(url=walk["url"], title=walk["title"], website=walk["website"])
-        snapshot = DOMSnapshot.from_dict(record)
-        indices = [int(n.backend_node_id) for n in snapshot.nodes if n.is_act]
+        snapshots = []
+        for record in build_graphs(_Page.from_walk(walk)):
+            record.update(url=walk["url"], title=walk["title"], website=walk["website"])
+            snapshots.append(DOMSnapshot.from_dict(record))
+        indices = [int(n.backend_node_id) for snapshot in snapshots for n in snapshot.nodes if n.is_act]
         page._dom_scout_targets = capture.evaluate_handle(
             "(capture, indices) => indices.map(i => capture.refs[i])", indices
         )
-        return snapshot
+        page._dom_scout_target_count = len(indices)
+        return snapshots
     finally:
         capture.dispose()
 
@@ -129,7 +145,7 @@ def _resolve_endpoint(host: str, port: int) -> str:
     return f"ws://{authority}:{port}{path}"
 
 
-def connect_and_extract(cdp_url: str, *, page_index: int = -1) -> DOMSnapshot:
+def connect_and_extract(cdp_url: str, *, page_index: int = -1, tiled: bool = False) -> DOMSnapshot | list[DOMSnapshot]:
     """Capture an existing local Chromium tab, defaulting to the last open page.
 
     Use only a trusted, dedicated debug browser. Disconnect after capture and
@@ -148,6 +164,8 @@ def connect_and_extract(cdp_url: str, *, page_index: int = -1) -> DOMSnapshot:
                 pages = [page for context in browser.contexts for page in context.pages]
                 if not -len(pages) <= page_index < len(pages):
                     raise ValueError("No open page at that index")
+                if tiled:
+                    return extract_tiled_from_page(pages[page_index])
                 return extract_from_page(pages[page_index])
             finally:
                 browser.close()
@@ -165,7 +183,8 @@ def execute_action(page, action_type: str, act_idx: int, value: str = "", timeou
     if action not in {"CLICK", "TYPE", "SELECT"}:
         raise ValueError("Expected CLICK, TYPE or SELECT")
     targets = getattr(page, "_dom_scout_targets", None)
-    if targets is None or type(act_idx) is not int or not 0 <= act_idx < DEFAULT_MAX_ACT:
+    count = getattr(page, "_dom_scout_target_count", DEFAULT_MAX_ACT)
+    if targets is None or type(act_idx) is not int or not 0 <= act_idx < count:
         raise ValueError("Expected a target from a live capture on this page")
     handle = targets.get_property(str(act_idx))
     try:

@@ -1,4 +1,4 @@
-"""Semantic DOM graph extractor (v2).
+"""Semantic DOM graph extractor for single snapshots and disjoint action tiles.
 
 Graph contract:
   nodes: kept elements in document (pre-)order; node_idx = position in that list.
@@ -460,6 +460,73 @@ def select_act(page: _Page, max_act: int) -> list[_El]:
     return chosen
 
 
+_INLINE_OR_ICON = INLINE_CHILD_TAGS | {"span", "svg", "img", "path", "use"}
+_CLASS_SEP = re.compile(r"[-_:/\s]+")
+_CLASS_NOISE = re.compile(
+    r"(?:[a-z]{1,2}\d+|\d+|css|sc|jsx|mui|chakra|tw|v|c|s|is|has|js|ng|mat|ant|el|fa|bi|md|lg|sm|xl|"
+    r"col|row|flex|grid|block|inline|hidden|active|hover|focus)", re.I,
+)
+
+
+def _readable_class_hint(el: _El) -> str:
+    """Use readable CSS class tokens as a last resort for unnamed icons."""
+    words = []
+    for token in _CLASS_SEP.split(el.attrs.get("class", "")):
+        if not 3 <= len(token) <= 24 or _CLASS_NOISE.fullmatch(token):
+            continue
+        if sum(c.isdigit() for c in token) >= max(2, len(token) // 2):
+            continue
+        if token.lower() not in words:
+            words.append(token.lower())
+        if len(words) == 6:
+            break
+    return " ".join(words)[:TEXT_CHAR_CAP]
+
+
+def _tier_175(page: _Page, el: _El, has_idesc: dict[int, bool]) -> bool:
+    """Widen visible candidates for tiled capture, including icon-only controls."""
+    if el.tag not in {"label", "th", "li", "svg", "img", "i", "div"} or not _visible(el):
+        return False
+    attrs = el.attrs
+    label = attrs.get("aria_label") or attrs.get("aria-label")
+    width, height = el.bbox[2:]
+    if el.tag == "svg" and (attrs.get("role") == "img" or label or attrs.get("title")):
+        return True  # A named SVG can be a target even inside a button.
+    if _nested_in_semantic(el):
+        return False
+    if el.tag == "label":
+        return True
+    if el.tag == "th":
+        return page.has_text(el)
+    if el.tag == "li":
+        return len(page.text(el, 260)) <= 240
+    if el.tag == "svg":
+        return width <= 160 and height <= 80
+    if el.tag == "img":
+        return bool(attrs.get("alt") or attrs.get("title") or label or (width <= 200 and height <= 200))
+    if el.tag == "i":
+        return (width <= 64 and height <= 64) or page.has_text(el)
+    if has_idesc[id(el)] or any(child.tag not in _INLINE_OR_ICON for child in el.children):
+        return False
+    return (0 < len(page.text(el, 100)) <= 80
+            or (width <= 64 and height <= 64 and bool(attrs.get("class") or label)))
+
+
+def _rank_tiled_candidates(page: _Page) -> list[_El]:
+    ranked = rank_act_candidates(page)
+    existing = set(ranked)
+    has_idesc = _interactive_desc_flags(page)
+    extra = [el for el in page.els if el not in existing and _tier_175(page, el, has_idesc)]
+
+    # Stable sorting preserves document order within each screen band.
+    def band(el):
+        y = el.bbox[1]
+        return (y >= 1080) + (y >= 2160) + (y >= 4320)
+
+    split = next((i for i, el in enumerate(ranked) if not _visible(el)), len(ranked))
+    return ranked[:split] + sorted(extra, key=band) + ranked[split:]
+
+
 def _ctx_join(parts: list[str], own: str) -> str:
     """Join context parts with ' > ', removing the node's own text from each part and dropping repeats."""
     out = []
@@ -477,9 +544,8 @@ def _ctx_role_ok(el) -> bool:
     return r in CONTAINER_ROLES or r in ITEM_ROLES or r in ("heading", "label", "dialog")
 
 
-def _keep_nodes(page: _Page, max_act: int, max_nodes: int) -> tuple[list[_El], set[int]]:
+def _keep_nodes(page: _Page, act: list[_El], max_nodes: int) -> tuple[list[_El], set[int]]:
     """Reserve space for actions first, then fill the remaining slots with context."""
-    act = select_act(page, min(max_act, max_nodes))
     act_set = {id(e) for e in act}
     budget = max(0, max_nodes - len(act))
 
@@ -584,7 +650,39 @@ def extract_dom_graph(html: str, max_act: int = DEFAULT_MAX_ACT, max_nodes: int 
 def _extract_graph(page: _Page, max_act: int, max_nodes: int, tokenizer=None) -> dict:
     if not 1 <= max_act <= DEFAULT_MAX_ACT or not 1 <= max_nodes <= MAX_NODES:
         raise ValueError("Expected max_act in 1..256 and max_nodes in 1..512")
-    kept, act_set = _keep_nodes(page, max_act, max_nodes)
+    act = select_act(page, min(max_act, max_nodes))
+    return _build_graph(page, act, max_nodes, tokenizer)
+
+
+def extract_tiled_dom_graphs(html: str, tile_size: int = DEFAULT_MAX_ACT, max_tiles: int = 6,
+                             tokenizer=None) -> list[dict]:
+    """Partition ranked controls across tiles. Each tile numbers actions in document order.
+
+    Context nodes may recur across tiles. An empty page yields one graph with no actions.
+    Supply bounding_box_rect attributes for visibility-based widening.
+    """
+    return _extract_tiles(_Page.from_html(html), tile_size, max_tiles, tokenizer)
+
+
+def _extract_tiles(page: _Page, tile_size: int, max_tiles: int, tokenizer=None) -> list[dict]:
+    if type(tile_size) is not int or not 1 <= tile_size <= DEFAULT_MAX_ACT:
+        raise ValueError("Expected tile_size in 1..256")
+    if type(max_tiles) is not int or max_tiles < 1:
+        raise ValueError("Expected a positive integer max_tiles")
+    ranked = _rank_tiled_candidates(page)
+    if not ranked:
+        return [_build_graph(page, [], MAX_NODES, tokenizer)]
+    tiles = []
+    for start in range(0, min(len(ranked), tile_size * max_tiles), tile_size):
+        act = sorted(ranked[start:start + tile_size], key=lambda el: el.order)
+        graph = _build_graph(page, act, MAX_NODES, tokenizer, icon_hints=True)
+        graph.update(tile_idx=len(tiles), n_total_ranked=len(ranked))
+        tiles.append(graph)
+    return tiles
+
+
+def _build_graph(page: _Page, act: list[_El], max_nodes: int, tokenizer, *, icon_hints=False) -> dict:
+    kept, act_set = _keep_nodes(page, act, max_nodes)
     kept_idx = {id(e): i for i, e in enumerate(kept)}
     par_idx, children, depth, sib_idx, edges = _induced_tree(kept, kept_idx)
     label_for: dict[int, int] = {}
@@ -598,7 +696,10 @@ def _extract_graph(page: _Page, max_act: int, max_nodes: int, tokenizer=None) ->
     texts = []
     for el in kept:
         if id(el) in act_set:
-            texts.append(_act_text(page, el))
+            text = _act_text(page, el)
+            if icon_hints and not text and el.tag in ("svg", "i", "img"):
+                text = _readable_class_hint(el)
+            texts.append(text)
         else:
             r = _role(el)
             if r in CONTAINER_ROLES:
@@ -852,7 +953,7 @@ def _compact_line(idx: int, node: dict, tc: int, cc: int) -> str:
     return f"{line} | {ctx}" if ctx else line
 
 
-def matched_text_tokens(record: dict, tok) -> int:
+def matched_text_tokens(record: dict, tok, *, allow_overflow=False) -> int:
     """Measure the compact all-actions baseline, excluding the chat wrapper.
 
     Select the first character limits that fit the evaluation prompt budget.
@@ -867,6 +968,6 @@ def matched_text_tokens(record: dict, tok) -> int:
         ids, truncated = builder.build(record, page)
         if not truncated and len(ids) <= 6144:
             break
-    if truncated:
+    if truncated and not allow_overflow:
         raise ValueError("All-actions baseline exceeds reader context")
     return len(tok(page, add_special_tokens=False)["input_ids"])

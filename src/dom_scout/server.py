@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__
 from .types import DOMSnapshot
+from .weights import FORMAT, FORMAT_V2
 
 MAX_BODY = 8 * 1024 * 1024
 FIELDS = {"goal", "snapshot", "cdp_url", "top_k", "action_history"}
@@ -38,7 +39,8 @@ def predict(engine, operation: str, body: dict) -> dict:
     goal = body.get("goal")
     if not isinstance(goal, str) or not goal.strip():
         raise InputError("goal must be a nonempty string")
-    k = body.get("top_k", 15 if operation == "shortlist" else 10)
+    tiled = getattr(engine, "format", FORMAT) == FORMAT_V2
+    k = body.get("top_k", 10 if operation == "step" else (20 if tiled else 15))
     if type(k) is not int or not 1 <= k <= 256:
         raise InputError("top_k must be an integer from 1 to 256")
     history = body.get("action_history", [])
@@ -60,7 +62,7 @@ def predict(engine, operation: str, body: dict) -> dict:
         if not isinstance(url, str) or not url:
             raise InputError("cdp_url must be a nonempty string")
         try:
-            snapshot = connect_and_extract(url)
+            snapshot = connect_and_extract(url, tiled=True) if tiled else connect_and_extract(url)
         except ImportError as exc:
             raise InputError("Install dom-scout[browser] for live extraction") from exc
         except ValueError as exc:
@@ -95,6 +97,7 @@ class _Handler(BaseHTTPRequestHandler):
         engine = self.server.engine
         self._reply(200, {
             "status": "ok", "mode": engine.mode, "device": str(engine.device),
+            "format": engine.format, "union": engine.use_union,
             "weights_sha256": engine.weights_sha256, "version": __version__,
         })
 

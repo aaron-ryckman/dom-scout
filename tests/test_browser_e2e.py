@@ -11,9 +11,9 @@ from threading import Thread
 
 import pytest
 
-from dom_scout.cdp import connect_and_extract, execute_action, extract_from_page
+from dom_scout.cdp import connect_and_extract, execute_action, extract_from_page, extract_tiled_from_page
 from dom_scout.types import ShortlistResult, StepResult
-from test_interfaces import _request, sidecar
+from test_interfaces import MODEL_PREFIXES, _request, model_config, sidecar
 
 
 class Form(BaseHTTPRequestHandler):
@@ -29,14 +29,17 @@ class Form(BaseHTTPRequestHandler):
         self.wfile.write(page)
 
 
-def test_browser_to_prediction():
+@pytest.mark.parametrize("prefix", MODEL_PREFIXES)
+def test_browser_to_prediction(prefix):
     binary = os.getenv("DOM_SCOUT_TEST_CHROME")
     if not binary:
         pytest.skip("Set DOM_SCOUT_TEST_CHROME to a dedicated test executable")
     from playwright.sync_api import sync_playwright
 
     python = os.getenv("DOM_SCOUT_TEST_MODEL_PYTHON", sys.executable)
-    with sidecar(python) as api, ThreadingHTTPServer(("127.0.0.1", 0), Form) as server:
+    args, _, mode = model_config(prefix)
+    with sidecar(python, args) as api, ThreadingHTTPServer(("127.0.0.1", 0), Form) as server:
+        assert _request(api + "/health")["mode"] == mode
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         profile = tempfile.mkdtemp(prefix="dom-scout-")
@@ -66,17 +69,26 @@ def test_browser_to_prediction():
                     assert targets["button"].bbox and targets["button"].visible
                     body = {"snapshot": snap.to_dict(), "goal": "Click Search"}
                     shortlist = ShortlistResult.from_dict(_request(api + "/v1/shortlist", body))
-                    step = StepResult.from_dict(_request(api + "/v1/step", body))
                     assert shortlist.n_act_slots == len(shortlist.candidates) == snap.n_act
                     assert "Search" in shortlist.shortlist_text
-                    assert step.stage1_topk == list(range(snap.n_act))
-                    assert step.raw_output and step.prompt_tokens > 0
-                    assert step.element in shortlist.candidates
-                    assert step.action_type in {"CLICK", "SELECT", "TYPE"}
+                    if mode == "hybrid":
+                        step = StepResult.from_dict(_request(api + "/v1/step", body))
+                        assert step.stage1_topk == list(range(snap.n_act))
+                        assert step.raw_output and step.prompt_tokens > 0
+                        assert step.element in shortlist.candidates
+                        assert step.action_type in {"CLICK", "SELECT", "TYPE"}
+                        indices = {tag: n.act_idx for tag, n in targets.items()}
+                    else:
+                        assert {"scout_ms", "zoom_ms", "total_ms"} <= shortlist.timing_ms.keys()
+                        tiles = extract_tiled_from_page(page, tile_size=2)
+                        assert len(tiles) > 1
+                        actions = [n for tile in tiles for n in tile.nodes if n.is_act]
+                        assert len({n.backend_node_id for n in actions}) == len(actions)
+                        indices = {n.tag: i for i, n in enumerate(actions)}
                     # Exercise known fixture targets independently of the prediction.
-                    execute_action(page, "TYPE", targets["input"].act_idx, "atlas")
-                    execute_action(page, "SELECT", targets["select"].act_idx, "Books")
-                    execute_action(page, "CLICK", targets["button"].act_idx)
+                    execute_action(page, "TYPE", indices["input"], "atlas")
+                    execute_action(page, "SELECT", indices["select"], "Books")
+                    execute_action(page, "CLICK", indices["button"])
                     assert page.locator("input").input_value() == "atlas"
                     assert page.locator("select").input_value() == "Books"
                     assert page.title() == "Done"
