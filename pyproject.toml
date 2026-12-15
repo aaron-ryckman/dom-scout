@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dom-scout"
-version = "0.2.0"
+version = "0.2.1"
 description = "Rank browser controls and predict the next action with a local graph encoder and Qwen3"
 readme = "README.md"
 requires-python = ">=3.10"

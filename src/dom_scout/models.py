@@ -658,8 +658,9 @@ class DOMZoomV6(nn.Module):
                              ["q_proj", "k_proj", "v_proj", "o_proj"])
         weight = hf.get_input_embeddings().weight
         hidden = weight.shape[1]
-        # Zoom uses the global embedding RMS. Its trainable checkpoint omits this buffer.
-        self.register_buffer("x0_rms", weight.detach().float().square().mean().sqrt())
+        # Zoom uses the global embedding RMS computed in chunks to avoid a full FP32 copy.
+        sq_sum = sum(float(block.detach().float().square().sum()) for block in weight.split(8192))
+        self.register_buffer("x0_rms", torch.tensor(math.sqrt(sq_sum / max(1, weight.numel())), dtype=torch.float32))
         self.slot_embed = nn.Parameter(torch.empty(hidden))
         self.role_emb = nn.Embedding(NUM_ROLES, 24)
         self.struct_enc = nn.Sequential(

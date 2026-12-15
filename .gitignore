@@ -2,7 +2,7 @@
 *.pth
 *.safetensors
 *.tar.gz
-weights/
+weights*/
 .venv*/
 .env
 *.egg-info/

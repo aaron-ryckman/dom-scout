@@ -22,7 +22,34 @@ CROSS_BACKBONE = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 FORMAT = "dom_scout_v1"
 FORMAT_V2 = "dom_scout_v2"
 VERSIONS = {FORMAT: "0.1.0", FORMAT_V2: "0.2.0"}
-ARCHIVE = f"dom-scout-weights-v{__version__}.tar.gz"
+VARIANT_BACKBONES = {"4b": BACKBONE_V2, "1.7b": BACKBONE}
+VARIANTS = tuple(VARIANT_BACKBONES)
+ARCHIVE = f"dom-scout-weights-v{VERSIONS[FORMAT_V2]}.tar.gz"
+
+
+def archive_filename(version: str = VERSIONS[FORMAT_V2], variant: str | None = None) -> str:
+    if variant in (None, "4b"):
+        return f"dom-scout-weights-v{version}.tar.gz"
+    if variant not in VARIANT_BACKBONES:
+        raise ValueError(f"Unsupported weights variant: {variant}")
+    return f"dom-scout-weights-{variant}-v{version}.tar.gz"
+
+
+def _parse_checksums(text: str) -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) != 2:
+            raise ValueError("Invalid SHA256SUMS.txt entry")
+        digest, name = parts
+        if name in digests:
+            raise ValueError(f"Duplicate SHA256SUMS.txt entry for {name}")
+        digests[name] = digest
+    return digests
+
+
 KINDS = {"scout.pt": "dom_port_v2", "hybrid.pt": "dom_hybrid_a5"}
 KINDS_V2 = {"scout.pt": "dom_scout_v4", "zoom.pt": "dom_zoom_v5", "cross.pt": "dom_cross_v5"}
 BUNDLE = (*KINDS, "manifest.json")
@@ -259,15 +286,19 @@ def load_weights(weights_dir, hybrid=True, zoom=True, cross=False):
     return _deserialize(manifest, _verified_files(Path(weights_dir), manifest, names))
 
 
-def package_release(out_dir) -> Path:
+def package_release(out_dir, variant: str | None = None) -> Path:
     """Create a flat archive and checksum list alongside the verified weights."""
     root = Path(out_dir)
     raw = (root / "manifest.json").read_bytes()
     manifest = _parse_manifest(raw)
+    if manifest["format"] == FORMAT_V2 and variant is not None:
+        expected_backbone = VARIANT_BACKBONES.get(variant)
+        if expected_backbone is None or manifest["backbone_hf_id"] != expected_backbone:
+            raise ValueError(f"Bundle backbone {manifest['backbone_hf_id']} does not match variant {variant}")
     blobs = _verified_files(root, manifest, manifest["files"])
     _deserialize(manifest, blobs)
     blobs["manifest.json"] = raw
-    filename = f"dom-scout-weights-v{manifest['version']}.tar.gz"
+    filename = archive_filename(manifest["version"], variant)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         stage = Path(tmp)
         with tarfile.open(stage / filename, "w:gz") as archive:
@@ -284,19 +315,22 @@ def package_release(out_dir) -> Path:
     return root / filename
 
 
-def download_weights(source: str, out_dir, sha256: str | None = None) -> Path:
+def download_weights(source: str, out_dir, sha256: str | None = None, variant: str | None = None) -> Path:
     """Use authenticated gh for owner/repo, or a pinned HTTPS or file URL."""
+    archive_name = archive_filename(VERSIONS[FORMAT_V2], variant)
     root = Path(out_dir)
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         stage = Path(tmp)
-        bundle = stage / ARCHIVE
+        bundle = stage / archive_name
         if re.fullmatch(r"[\w.-]+/[\w.-]+", source):
             subprocess.run(["gh", "release", "download", f"v{__version__}", "--repo", source,
-                            "--pattern", ARCHIVE, "--pattern", "SHA256SUMS.txt", "--dir", tmp], check=True)
+                            "--pattern", archive_name, "--pattern", "SHA256SUMS.txt", "--dir", tmp], check=True)
             if not sha256:
-                lines = (stage / "SHA256SUMS.txt").read_text(encoding="ascii").splitlines()
-                sha256 = dict((name, digest) for digest, name in map(str.split, lines)).get(ARCHIVE)
+                checksums = _parse_checksums((stage / "SHA256SUMS.txt").read_text(encoding="ascii"))
+                sha256 = checksums.get(archive_name)
+                if not sha256:
+                    raise ValueError(f"Missing SHA256SUMS.txt entry for {archive_name}")
         elif source.startswith(("https://", "file://")) and sha256:
             with urlopen(source, timeout=60) as response, bundle.open("wb") as output:
                 shutil.copyfileobj(response, output)
@@ -317,6 +351,9 @@ def download_weights(source: str, out_dir, sha256: str | None = None) -> Path:
         if "manifest.json" not in seen:
             raise ValueError("Incomplete bundle")
         manifest = read_manifest(stage)
+        if variant is not None and manifest["format"] == FORMAT_V2:
+            if manifest["backbone_hf_id"] != VARIANT_BACKBONES[variant]:
+                raise ValueError(f"Downloaded bundle backbone {manifest['backbone_hf_id']} does not match variant {variant}")
         if seen != {*manifest["files"], "manifest.json"}:
             raise ValueError("Missing or unexpected archive members")
         load_weights(stage, cross="cross.pt" in seen)

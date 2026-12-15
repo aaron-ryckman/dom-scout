@@ -1,6 +1,8 @@
-# DOM Scout v0.2.0
+# DOM Scout v0.2.1 (Bundle Format v0.2.0)
 
 DOM Scout ranks controls for supervised browser research. A human should review every proposed action. The model often ranks the wrong control first, even when the intended target is in the shortlist.
+
+> **Research preview weights notice:** Training data includes Mind2Web (CC BY 4.0) and WebLINX (**CC BY-NC-SA 4.0**, non-commercial). Release bundles also include the fine-tuned `ms-marco-MiniLM-L-6-v2` weights (Apache-2.0). Treat these checkpoints as research/evaluation artifacts; retrain without CC BY-NC-SA data before commercial distribution.
 
 ## Two-pass retrieval
 
@@ -12,7 +14,7 @@ The package also supports a matched Qwen3-1.7B pair with token-level late intera
 
 ## Evaluation
 
-The original Mind2Web Cross-Website evaluation used 250 held-out examples. The target was reachable in the extracted controls for 234. The percentages below use all 250 examples. Top-K counts a hit when the correct control is among the first K predictions.
+The original Mind2Web Cross-Website development evaluation used 250 examples (128 trajectories across 10 held-out websites) on precomputed v4 graphs (`<=512` actions / `<=768` nodes per tile, up to 3 tiles; 234/250 reachable). Because checkpoints were selected on this website-disjoint split, treat results as development-set measurements rather than an untouched test benchmark; the packaged SDK uses `<=256` actions / `<=512` nodes per tile (up to 6 tiles). All percentages below use `n = 250`. Top-K counts a hit when the correct control is among the first K predictions.
 
 | Pass 1 selection | Top-10 | Top-20 | Top-30 | Top-50 | Median Zoom latency |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -59,7 +61,7 @@ The original evaluation used [osunlp/Mind2Web](https://huggingface.co/datasets/o
 
 | Outcome | A2 | A5 | Paired p |
 | --- | ---: | ---: | ---: |
-| Correct target, clean | 43/250 (17.2%) | 73/250 (29.2%) | 1.4e-4 |
+| Correct target, clean | 43/250 (17.2%) | 73/250 (29.2%) | 1.35e-4 |
 | Chose injected decoy, Adv-Hard | 29/250 (11.6%) | 7/250 (2.8%) | 1.05e-5 |
 
 A5 reached 28.4% clean target plus operation accuracy and 24.4% strict accuracy including required values. These results measure individual decisions. End-to-end task completion was not measured. A3 alone retrieved the correct element at Top-10 in 61.2% and Top-20 in 70.4% of cases.

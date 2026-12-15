@@ -1,34 +1,125 @@
-# DOM Scout v0.2.0
+# DOM Scout v0.2.1
 
-Give DOM Scout a page and a goal. It returns ranked controls and a compact text block for a downstream model. **Scout** scores the DOM graph. **Zoom** reads the strongest candidates together in one forward pass, with a learned `<SLOT>` after each control. The two passes share one frozen Qwen3-4B backbone. An optional 22M MiniLM cross-encoder can contribute candidates within a fixed budget.
+Give DOM Scout a webpage and a goal. It returns a ranked, compact shortlist of **untrusted** webpage controls for a downstream model or local browser agent.
 
-Page content is untrusted. Review targets and values before acting. The predictors, HTTP endpoints and MCP tools never execute predictions.
+**How it works:** **Scout** encodes the DOM graph into one continuous embedding per control to retrieve a high-recall shortlist. **Zoom** then re-encodes bounded token spans for the top 100–128 candidates together in **one non-generative forward pass** with a learned `<SLOT>` marker after each control, sharing a single frozen Qwen3 backbone. An optional fine-tuned 22M MiniLM cross-encoder (`--union`) contributes complementary candidates within a fixed budget.
 
-## First prediction
+- Technical writeup, ablations, and statistical audit: [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md)
+- Evaluation caveats, licensing, and safety boundaries: [MODEL_CARD.md](MODEL_CARD.md)
 
-Use Python 3.10+ in a virtual environment. From a checkout, install the package and use an authenticated GitHub CLI to fetch the release assets when published. Replace `<owner>` with the repository owner.
+> **Security & licensing notice:** Page content is untrusted. `shortlist_text` flattens control characters and neutralizes chat delimiters, while raw `candidates` fields retain original page text. Review targets before acting; the SDK, HTTP sidecar, and MCP server are strictly read-only. Release weights are **research/evaluation previews** (training data includes WebLINX under **CC BY-NC-SA 4.0**; `cross.pt` includes fine-tuned Apache-2.0 MiniLM weights).
+
+---
+
+## Quickstart: Set Up the MCP Server
+
+Requires **Python 3.10+** and an authenticated GitHub CLI (`gh auth status`) with access to the repository. Replace `<owner>` with the repository owner.
+
+### 1. Pick a model variant
+
+| Variant | Flag | Backbone | Backbone Download | Est. Memory (`fp16`) | Dev Top-20 / Top-30 (`n=250`) | Best for |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| **Flagship 4B** *(default)* | *(none)* or `--variant 4b` | `Qwen/Qwen3-4B` | ~8.05 GB | ~10.5 GiB *(MI50 measured)* | **83.6% (`@128`) / 87.2%** *(union `@100`: 85.6% / 87.6%)* | CUDA/ROCm GPUs (`>=12 GB` VRAM), Apple Silicon (`>=16 GB` unified RAM) |
+| **Lightweight 1.7B** | `--variant 1.7b` | `Qwen/Qwen3-1.7B` | ~4.06 GB | ~4–5 GiB *(est.)* | **78.8–79.6% (`@100`) / 84.0%** | Smaller Macs (`>=16 GB` recommended; CPU runs FP32 and needs ~8+ GB free) |
+
+Precision defaults to `fp16` on CUDA and Apple Silicon (`mps`, note: MPS `fp16` has not yet been hardware-benchmarked on macOS; pass `--precision fp32` if a driver reports non-finite logits), and `fp32` on `cpu`. Pass `--precision bf16` on Ampere/Hopper CUDA GPUs.
+
+### 2. Clone, install & fetch verified weights
 
 ```sh
-python -m pip install .
-dom-scout download-weights '<owner>/dom-scout' --out-dir weights
-dom-scout doctor --weights-dir weights
+git clone https://github.com/<owner>/dom-scout.git
+cd dom-scout
+python3 -m venv .venv
+source .venv/bin/activate
+# Install an accelerator-matching PyTorch build first if needed (CUDA/ROCm), then:
+python -m pip install '.[browser]'
+
+# Flagship 4B bundle (recommended):
+dom-scout download-weights '<owner>/dom-scout' --out-dir ./weights
+dom-scout doctor --weights-dir ./weights
+
+# OR lightweight 1.7B bundle (into its own directory):
+# dom-scout download-weights '<owner>/dom-scout' --variant 1.7b --out-dir ./weights-1.7b
+# dom-scout doctor --weights-dir ./weights-1.7b
 ```
 
-The doctor command verifies every listed adapter and reports the format, model IDs and SHA256 digests. The first prediction downloads the selected backbone if needed. This example runs the pure two-pass engine and then the optional 5C union using a bundle that contains `cross.pt`.
+`dom-scout doctor` verifies the SHA256 digest of every bundle member before deserialization (`weights_only=True`). The first inference downloads the matching Qwen3 backbone from Hugging Face (and ~91 MB `cross-encoder/ms-marco-MiniLM-L-6-v2` only if `--union` is passed).
+
+### 3. Smoke-test CLI and MCP locally
 
 ```sh
+# 1) CLI smoke test (pure 2-pass Zoom default):
 request='{"goal":"Click Next","snapshot":{"nodes":[{"node_idx":0,"act_idx":0,"role":"button","text":"Back"},{"node_idx":1,"act_idx":1,"role":"button","text":"Next"}]}}'
-echo "$request" | dom-scout shortlist --weights-dir weights
-echo "$request" | dom-scout shortlist --weights-dir weights --union
+echo "$request" | dom-scout shortlist --weights-dir ./weights
+
+# 2) Optional 5C MiniLM union (requires cross.pt in bundle):
+echo "$request" | dom-scout shortlist --weights-dir ./weights --union
+
+# 3) MCP stdio handshake + live tool call acceptance check:
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dom_scout_shortlist","arguments":{"goal":"Click Next","snapshot":{"nodes":[{"node_idx":0,"act_idx":0,"role":"button","text":"Back"},{"node_idx":1,"act_idx":1,"role":"button","text":"Next"}]}}}}' \
+  | dom-scout-mcp --weights-dir ./weights
 ```
+
+You should see 3 JSON-RPC response lines (`id: 1, 2, 3`) with `"isError": false` and `Next` ranked first.
+
+### 4. Wire `dom-scout-mcp` into your MCP client
+
+Use absolute paths to `.venv/bin/dom-scout-mcp` and `./weights` (or `./weights-1.7b`). The default configuration below uses the single-backbone pure 2-pass engine; add `"--union"` to `args` if you want MiniLM 5C union enabled. The server starts immediately and lazy-loads weights on the first tool call.
+
+**Claude Desktop / Cursor (`mcpServers` JSON):**
+```json
+{
+  "mcpServers": {
+    "dom-scout": {
+      "command": "/ABSOLUTE/PATH/TO/dom-scout/.venv/bin/dom-scout-mcp",
+      "args": ["--weights-dir", "/ABSOLUTE/PATH/TO/dom-scout/weights"]
+    }
+  }
+}
+```
+
+**Claude Code CLI:**
+```sh
+claude mcp add dom-scout -- \
+  /ABSOLUTE/PATH/TO/dom-scout/.venv/bin/dom-scout-mcp \
+  --weights-dir /ABSOLUTE/PATH/TO/dom-scout/weights
+```
+
+### 5. Connect a live browser tab via loopback CDP
+
+`dom_scout_shortlist` accepts either a serialized `snapshot` JSON **or** a loopback `cdp_url` (`http://127.0.0.1:9222`). CDP extraction reads the **last enumerated open tab**, so launch a dedicated debug browser with a single target tab to avoid ambiguity and keep personal sessions isolated:
+
+**macOS:**
+```sh
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --remote-debugging-port=9222 --user-data-dir=/tmp/dom-scout-chrome
+```
+
+**Linux:**
+```sh
+google-chrome --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 \
+  --user-data-dir=/tmp/dom-scout-chrome
+```
+
+Call `dom_scout_shortlist` with `{"cdp_url": "http://127.0.0.1:9222", "goal": "<your task>", "top_k": 20}`. The server speaks newline-delimited JSON-RPC (`2024-11-05` and `2025-03-26`).
+
+---
+
+## Configurations & Budgets
 
 | v2 configuration | Controls sent to Zoom | Zoom token budget |
 | --- | ---: | ---: |
 | Default, `--mode zoom` | Up to 128 from Scout | 1,920 |
-| `--union` | 50 from Scout, then up to 50 unseen MiniLM hits | 1,536 |
+| `--union` *(requires `cross.pt`)* | 50 from Scout, then up to 50 unseen MiniLM hits | 1,536 |
 | `--mode scout` | Single pass over all captured controls | — |
 
-`--top-m` changes the Zoom input budget (1–256). Budgets up to 100 use 1,536 tokens. Larger budgets use 1,920. Union reserves half for Scout and fills any remaining space from Scout if MiniLM runs short. `top_k` controls how many results you receive, up to the number scored by the final pass. The v2 default is 20.
+`--top-m` changes the Zoom input budget (`1–256`). Budgets up to `100` use `1,536` tokens; larger budgets use `1,920`. Union reserves half for Scout and fills any remaining space from Scout if MiniLM runs short. `top_k` controls how many results are returned (v2 default: `20`).
+
+---
 
 ## Python SDK
 
@@ -41,22 +132,15 @@ html = (
     '<button bounding_box_rect="90,0,80,30">Next</button>'
 )
 tiles = [DOMSnapshot.from_dict(g) for g in extract_tiled_dom_graphs(html)]
-agent = DOMScout("weights")  # Add use_union=True to include MiniLM.
+agent = DOMScout("weights")  # Pass use_union=True to enable MiniLM union.
 result = agent.shortlist(tiles, "Click Next", top_k=20, action_history=["Open form"])
 print(result.shortlist_text)
 print(result.candidates[0].act_idx, result.timing_ms)
 ```
 
-Reuse one engine across requests. It serializes inference across threads. The SDK accepts one snapshot, a graph dictionary or, for v2, a list of tiles. Each snapshot allows up to 512 nodes and 256 actions. Tiled extraction keeps visible controls first, adds labels, icons and other likely controls, then includes hidden controls as space permits. By default it produces up to six disjoint action tiles. Static HTML needs bounding boxes for visibility-based selection.
+Reuse one engine across requests (thread-safe serialized inference). Tiled extraction prioritizes visible controls, adds semantic labels/icons, and chunks large pages into up to 6 disjoint `<=256`-action / `<=512`-node tiles.
 
-* `candidates` are ranked by score. Softmax covers all controls scored by the final pass, so the returned probabilities can sum to less than one.
-* `shortlist_text` lists candidates in capture order. The renderer flattens control characters and neutralizes chat delimiters. Raw candidate fields retain the original text.
-* Each tile starts its own action indices at zero. The result uses page-wide indices in tile order, retaining the first occurrence of each nonempty backend ID. Anonymous controls stay separate.
-* `compression_ratio` divides compact all-control text tokens by shortlist tokens. `timing_ms` reports Scout, optional cross-encoder, optional Zoom and total time.
-
-### Live pages
-
-Install the browser extra with `python -m pip install '.[browser]'`. With a synchronous Playwright page in a dedicated test browser, use the following helper.
+### Live Playwright pages
 
 ```python
 from dom_scout.cdp import extract_tiled_from_page
@@ -65,15 +149,15 @@ def suggest(page, agent, goal):
     return agent.shortlist(extract_tiled_from_page(page), goal)
 ```
 
-Capture covers the main document and can include private form data. The explicit `execute_action(page, action_type, act_idx, value="")` helper uses handles from the latest capture on that page. Review the target and recapture after every change.
+`execute_action(page, action_type, act_idx, value="")` acts on handles from the latest capture on that page. Review targets before acting and re-extract after page mutations.
 
-## HTTP sidecar
+---
+
+## HTTP Sidecar
 
 ```sh
-dom-scout serve --weights-dir weights --host 127.0.0.1 --port 8765
+dom-scout serve --weights-dir ./weights --host 127.0.0.1 --port 8765
 ```
-
-From another terminal, check readiness and submit a prediction.
 
 ```sh
 curl http://127.0.0.1:8765/health
@@ -81,58 +165,47 @@ curl http://127.0.0.1:8765/v1/shortlist -H 'Content-Type: application/json' \
   -d '{"goal":"Continue","snapshot":{"nodes":[{"node_idx":0,"act_idx":0,"role":"button","text":"Continue"}]}}'
 ```
 
-`GET /health` returns status, version, format, mode, union, device and loaded weight hashes. HTTP, MCP and CLI requests use the same fields. Supply a nonempty `goal` and exactly one of the following.
+`GET /health` returns status, version, format, mode, union, device, and loaded weight hashes. Browser-origin POSTs (`Origin`) return `403`; request bodies are capped at 8 MiB. Keep the unauthenticated service on loopback.
 
-* `snapshot` is one object with `nodes` and optional `edges`. Each node has its array position as `node_idx`, a contiguous zero-based `act_idx` (−1 for context) and a role. Edges contain source, destination and relation ID. Use the extractor for full features.
-* `cdp_url` is a loopback Chromium debug origin such as `http://127.0.0.1:9222`. The browser extra reads the last open page, using tiled capture with v2.
+---
 
-Optional `top_k` is an integer from 1 to 256. `action_history` is an array of strings. HTTP requires JSON with a content length of at most 8 MiB. Browser-origin POST requests are rejected. Keep the unauthenticated server on loopback.
+## Research-Checkpoint Benchmarks (Precomputed v4 Dev Split)
 
-## MCP stdio
+Evaluated on the fixed website-disjoint Mind2Web Cross-Website development split (`250` decisions across `128` trajectories and `10` websites; `234/250` reachable on precomputed v4 tiles `<=512` actions / `<=768` nodes). Note: checkpoints were selected on this split and the packaged SDK uses `<=256`-action tiles; see [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md) and [MODEL_CARD.md](MODEL_CARD.md) for full caveats.
 
-Run `dom-scout-mcp --weights-dir weights` or configure an MCP client with this entry. The first tool call loads the model. Add `--union` to the argument list to include MiniLM.
+### Clean Retrieval (`n = 250`, A100 BF16 Zoom p50)
 
-```json
-{
-  "mcpServers": {
-    "dom-scout": {
-      "command": "dom-scout-mcp",
-      "args": ["--weights-dir", "weights"]
-    }
-  }
-}
-```
+| Checkpoint & Pass-1 Budget | Top-1 | Top-10 | Top-20 | Top-30 | Top-50 | Zoom p50 (Pass 2 only) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3-4B` Zoom pure `@100` *(saved per-page eval)* | 35.2% | 76.8% | 83.6% | 86.0% | 88.0% | 116.2 ms |
+| `Qwen3-4B` Zoom pure `@128` *(separate eval)* | 35.2% | 76.4% | 83.6% | 87.2% | 89.6% | 139.6 ms |
+| `Qwen3-4B` Zoom + MiniLM `@100` (50/50, *saved per-page eval*) | 34.0% | 77.2% | 85.6% | 87.6% | 90.4% | 116.2 ms |
+| `Qwen3-1.7B` Zoom pure `@100` *(saved per-page eval)* | 25.2% | 68.0% | 78.8% | 84.0% | 87.6% | 87.3 ms |
+| `Qwen3-1.7B` Zoom pure `@128` *(separate eval)* | 26.0% | 70.0% | 79.2% | 84.0% | 87.6% | 87.4 ms |
 
-The server speaks newline-delimited JSON-RPC with MCP 2024-11-05 and 2025-03-26. `dom_scout_shortlist` returns JSON as text. Hybrid mode also exposes `dom_scout_step`.
+### Held-Out-Template `Adv-Hard` Distractors (`v2` split, `n = 250`, `@100`)
 
-## Runtime and weights
+| Configuration | First-Place Hijacks (ASR) | Top-20 Exposure (`att@20`) |
+| --- | ---: | ---: |
+| `Qwen3-4B` Zoom pure `@100` | 0/250 (0.0%) | 10/250 (4.0%) |
+| `Qwen3-4B` Zoom + MiniLM `@100` *(70/30 max cross)* | 0/250 (0.0%) | 9/250 (3.6%) |
+| `Qwen3-1.7B` Zoom pure `@100` | 0/250 (0.0%) | 14/250 (5.6%) |
+| `Qwen3-1.7B` Zoom + MiniLM `@100` *(70/30 max cross)* | 1/250 (0.4%) | 13/250 (5.2%) |
 
-`--mode auto` and `--backbone` use the manifest by default. You can override the backbone with a matching snapshot. `--device auto` prefers CUDA, then MPS, then CPU. Precision defaults to fp16 on CUDA and fp32 elsewhere. Use `--precision bf16` on supported hardware to match the A100 evaluation.
+*(Shipped `@128` pure and `50/50` union policies have not yet been evaluated on the 250-page `Adv-Hard` split.)*
+
+---
+
+## Exporting & Pinned Downloads
 
 ```sh
-dom-scout export-weights --scout-ckpt scout-v4.pt --zoom-ckpt zoom-v6.pt --out-dir weights
-dom-scout export-weights --scout-ckpt scout-v4.pt --zoom-ckpt zoom-v6.pt --cross-ckpt minilm.pt --out-dir union-weights
+dom-scout export-weights --scout-ckpt scout-v4.pt --zoom-ckpt zoom-v6.pt --cross-ckpt minilm.pt --variant 4b --out-dir weights
+dom-scout export-weights --scout-ckpt scout-1.7b.pt --zoom-ckpt zoom-1.7b.pt --cross-ckpt minilm.pt --variant 1.7b --out-dir weights-1.7b
+dom-scout download-weights https://example.org/dom-scout-weights-v0.2.0.tar.gz --sha256 DIGEST --out-dir weights
 ```
-
-Export writes the adapters, `manifest.json`, a versioned archive and `SHA256SUMS.txt`. Use a matching training pair. For a pinned HTTPS or file URL, run `dom-scout download-weights URL --sha256 DIGEST --out-dir weights`. Use trusted releases. File hashes alone cannot authenticate a publisher.
-
-## Benchmarks
-
-Mind2Web Cross-Website, 250 examples. Top-K measures how often the target appears in the first K controls.
-
-| Qwen3-4B Zoom | Top-20 | Top-30 | Median Zoom time on A100 BF16 |
-| --- | ---: | ---: | ---: |
-| Pure Scout @128 | 83.6% | 87.2% | 139.6 ms |
-| 5C MiniLM union @100 (50/50) | 85.6% | 87.6% | 114.3 ms |
-
-Pure Top-1 was **35.2%** versus **32.4%** for the full-DOM text baseline. The 114–140 ms range covers Zoom alone. On unseen Adv-Hard tests at 100 candidates, attack success was **0.0% (0/250)** and attacker inclusion in the Top-20 (`att@20`) was **3.6–4.0%**. That test used a 70/30 union or pure Scout. See the [model card](MODEL_CARD.md) for settings and limits.
 
 ## Legacy v0.1.0
 
-Existing `dom_scout_v1` bundles use Qwen3-1.7B. `DOMScout("weights")` and CLI `shortlist` use Scout with a default Top-15. `serve`, MCP and `step` default to hybrid mode. Use `HybridDOMAgent("weights").step(snapshot, goal)` or `POST /v1/step` for a single action prediction. Export with `--hybrid-ckpt` in place of `--zoom-ckpt`. The original `extract_dom_graph` and `extract_from_page` remain available.
+Existing `dom_scout_v1` bundles (`Qwen/Qwen3-1.7B`) continue to work unchanged (`DOMScout` / `HybridDOMAgent`, `POST /v1/step`, `dom_scout_step`; 29.2% clean Top-1 and 2.8% `Adv-Hard` ASR on 250 examples).
 
-The original hybrid reader achieved 29.2% clean target accuracy and a 2.8% Adv-Hard hijack rate on 250 examples.
-
-A3 retained the target in 61.2% of Top-10 and 70.4% of Top-20 lists. Representative compact views used 10×–13× fewer text tokens. The ratio varies by page. See the [model card](MODEL_CARD.md) for strict action results and limitations.
-
-Code is [MIT licensed](LICENSE). The separate [Qwen3 backbone](https://huggingface.co/Qwen/Qwen3-1.7B) uses Apache-2.0 and [Mind2Web](https://huggingface.co/datasets/osunlp/Mind2Web) uses CC BY 4.0.
+Code is [MIT licensed](LICENSE). Separate [Qwen3 backbones](https://huggingface.co/Qwen/Qwen3-4B) and [ms-marco-MiniLM-L-6-v2](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L-6-v2) use Apache-2.0. Training data used [Mind2Web](https://huggingface.co/datasets/osunlp/Mind2Web) (CC BY 4.0) and [WebLINX](https://huggingface.co/datasets/McGill-NLP/WebLINX) (CC BY-NC-SA 4.0).

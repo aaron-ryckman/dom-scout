@@ -204,3 +204,47 @@ def test_legacy_auto(monkeypatch, tmp_path, command, expected):
 def test_export_options(options):
     with pytest.raises(SystemExit, match="2"):
         cli.main(["export-weights", "--scout-ckpt", "s", "--out-dir", "out", *options])
+
+
+@pytest.mark.parametrize("dev_type,expected_dtype", [
+    ("cuda", torch.float16), ("mps", torch.float16), ("cpu", torch.float32),
+])
+def test_default_precision_per_device(monkeypatch, tmp_path, dev_type, expected_dtype):
+    from dom_scout.weights import FORMAT_V2, export_portable_weights_v2
+    from test_weights_v2 import checkpoints
+
+    scout, zoom, _ = checkpoints(tmp_path)
+    bundle = tmp_path / "bundle"
+    export_portable_weights_v2(scout, zoom, bundle)
+    monkeypatch.setattr(engine, "resolve_device", lambda _: torch.device(dev_type))
+    load = Mock(return_value=(object(), Tokenizer()))
+    monkeypatch.setattr(engine, "load_backbone", load)
+    monkeypatch.setattr(engine, "DOMScoutV4", Mock(return_value=Scout()))
+    monkeypatch.setattr(engine, "DOMZoomV6", Mock())
+    agent = engine.DOMScout(bundle, device="auto")
+    assert agent.format == FORMAT_V2 and load.call_args.args[2] == expected_dtype
+
+
+def test_variant_archive_filename(tmp_path):
+    from dom_scout.weights import (
+        BACKBONE, _parse_checksums, archive_filename, download_weights, export_portable_weights_v2,
+        package_release, sha256_file,
+    )
+    from test_weights_v2 import checkpoints
+
+    scout, zoom, _ = checkpoints(tmp_path, backbone=BACKBONE)
+    bundle = tmp_path / "bundle-17b"
+    export_portable_weights_v2(scout, zoom, bundle)
+    archive = package_release(bundle, variant="1.7b")
+    assert archive.name == "dom-scout-weights-1.7b-v0.2.0.tar.gz"
+    assert archive_filename("0.2.0", "4b") == "dom-scout-weights-v0.2.0.tar.gz"
+    with pytest.raises(ValueError, match="does not match variant 4b"):
+        package_release(bundle, variant="4b")
+    with pytest.raises(ValueError, match="does not match variant 4b"):
+        download_weights(archive.as_uri(), tmp_path / "bad-variant", sha256_file(archive), variant="4b")
+    installed = download_weights(archive.as_uri(), tmp_path / "ok-variant", sha256_file(archive), variant="1.7b")
+    assert (installed / "manifest.json").exists()
+    with pytest.raises(ValueError, match="Duplicate SHA256SUMS.txt"):
+        _parse_checksums("aa  a.tar.gz\nbb  a.tar.gz\n")
+    with pytest.raises(ValueError, match="Unsupported weights variant"):
+        archive_filename("0.2.0", "99b")

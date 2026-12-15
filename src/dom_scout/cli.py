@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import subprocess
 import sys
 from importlib.metadata import version
 from pathlib import Path
@@ -74,11 +75,14 @@ def main(argv=None):
     reader.add_argument("--hybrid-ckpt")
     reader.add_argument("--zoom-ckpt")
     export.add_argument("--cross-ckpt")
+    export.add_argument("--variant", choices=("4b", "1.7b"), help="Optional release archive variant label")
     export.add_argument("--out-dir", type=Path, required=True)
     fetch = commands.add_parser("download-weights", help="Install a verified release archive")
     fetch.add_argument("source", help="owner/repo for gh, or HTTPS/file URL")
     fetch.add_argument("--out-dir", type=Path, required=True)
     fetch.add_argument("--sha256", help="Trusted archive digest (required for URLs)")
+    fetch.add_argument("--variant", choices=("4b", "1.7b"), default="4b",
+                       help="Model size variant (4b flagship default, or 1.7b lightweight)")
     doctor = commands.add_parser("doctor", help="Report dependencies, device and optional bundle hashes")
     doctor.add_argument("--weights-dir", type=Path)
     args = parser.parse_args(argv)
@@ -90,9 +94,10 @@ def main(argv=None):
                 parser.error("--cross-ckpt requires --zoom-ckpt")
             else:
                 result = export_portable_weights(args.scout_ckpt, args.hybrid_ckpt, args.out_dir)
-            package_release(args.out_dir)
+            package_release(args.out_dir, variant=args.variant)
         elif args.command == "download-weights":
-            result = {"weights_dir": str(download_weights(args.source, args.out_dir, args.sha256))}
+            result = {"weights_dir": str(download_weights(args.source, args.out_dir, args.sha256,
+                                                          variant=args.variant))}
         elif args.command == "doctor":
             from .engine import resolve_device
 
@@ -113,6 +118,11 @@ def main(argv=None):
 
             body = json.load(args.input)
             result = predict(load_engine(args), args.command, body)
+    except subprocess.CalledProcessError as exc:
+        parser.error(
+            f"Download command failed (exit {exc.returncode}). "
+            "Ensure GitHub CLI (gh) is authenticated and you have access to the repository and release tag."
+        )
     except (ValueError, OSError, KeyError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, allow_nan=False))

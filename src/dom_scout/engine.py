@@ -115,7 +115,7 @@ class DOMScout:
         self.top_m = top_m if top_m is not None else (100 if use_union else 128)
         self.max_seq_toks = 1536 if self.top_m <= 100 else 1920
         self.device = resolve_device(device)
-        precision = precision or ("fp16" if self.device.type == "cuda" else "fp32")
+        precision = precision or ("fp16" if self.device.type in ("cuda", "mps") else "fp32")
         dtypes = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
         if precision not in dtypes:
             raise ValueError("Expected fp16, bf16 or fp32")
