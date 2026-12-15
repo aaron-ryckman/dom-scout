@@ -141,10 +141,14 @@ class ShortlistResult(JSONRecord):
     shortlist_tokens: int
     compression_ratio: float
     timing_ms: dict[str, float]
+    confidence: float | None = None
+    suggest_full_dom: bool = False
 
     @classmethod
     def from_dict(cls, obj):
-        return cls(**{**obj, "candidates": [Candidate.from_dict(c) for c in obj["candidates"]]})
+        result = super().from_dict(obj)
+        result.candidates = [Candidate.from_dict(c) for c in result.candidates]
+        return result
 
 
 @dataclass

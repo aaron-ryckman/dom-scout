@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 from time import perf_counter
@@ -16,6 +17,32 @@ from .types import Candidate, DOMSnapshot, ShortlistResult, StepResult
 from .weights import BACKBONE_V2, FORMAT_V2, load_weights, read_manifest
 
 _DEFAULT_TOP_K = object()
+CONFIDENCE_TEMPERATURE = 2.0
+CONFIDENCE_FALLBACK_THRESHOLD = 0.50
+
+
+def shortlist_confidence(logits: torch.Tensor, top_k: int, *, has_absent: bool = True,
+                         temperature: float = CONFIDENCE_TEMPERATURE) -> float:
+    """Return top-k probability mass, optionally including Zoom's absent class in the denominator."""
+    return round(_shortlist_confidence_raw(logits, top_k, has_absent=has_absent, temperature=temperature), 4)
+
+
+def _shortlist_confidence_raw(logits: torch.Tensor, top_k: int, *, has_absent: bool, temperature: float) -> float:
+    if top_k < 0:
+        raise ValueError("top_k must be non-negative")
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError("temperature must be finite and positive")
+    if not torch.isfinite(logits).all():
+        raise ValueError("logits must be finite")
+    if not logits.numel() or top_k == 0:
+        return 0.0
+    scores = logits.float().sort(descending=True).values / temperature
+    if has_absent:
+        # Zoom scores are already relative to the absent logit.
+        scores = torch.cat((scores, scores.new_zeros(1)))
+    probs = scores.softmax(-1)
+    mass = probs[:min(top_k, len(logits))].sum().item()
+    return min(1.0, max(0.0, mass))
 
 
 def resolve_device(device="auto"):
@@ -147,7 +174,7 @@ class DOMScout:
                              probs[i], float(logits[i]), bool(node["flags"][1]), node["bbox"])
 
         ranked = logits.topk(min(k, len(order))).indices.tolist()
-        return [candidate(i) for i in ranked], sorted(ranked)
+        return [candidate(i) for i in ranked], sorted(ranked), logits
 
     def _rank_v2(self, records, top_k):
         start = perf_counter()
@@ -181,7 +208,7 @@ class DOMScout:
             candidates.append(Candidate(idx, node["backend_node_id"], node["role"], node["text"],
                                         node["ctx_text"], probs[local], float(logits[local]),
                                         bool(node["flags"][1]), node["bbox"]))
-        return record, candidates, timing
+        return record, candidates, timing, logits
 
     def shortlist(self, snapshot, goal, top_k=_DEFAULT_TOP_K, action_history=()) -> ShortlistResult:
         """Return ranked candidates and compact text in capture order. Defaults to 20 for v2, 15 for v1."""
@@ -195,18 +222,25 @@ class DOMScout:
         records = [_prepare(s, goal, action_history, top_k) for s in snapshots]
         with self._lock:
             if v2:
-                record, candidates, timing = self._rank_v2(records, top_k)
+                record, candidates, timing, logits = self._rank_v2(records, top_k)
                 indices = sorted(c.act_idx for c in candidates)
             else:
                 record = records[0]
                 ranking = perf_counter()
-                candidates, indices = self._rank(record, top_k)
+                candidates, indices, logits = self._rank(record, top_k)
                 timing = {"scout_ms": _elapsed(ranking)}
+            zoom = v2 and self.mode == "zoom"
+            raw_mass = _shortlist_confidence_raw(
+                logits, len(candidates), has_absent=zoom, temperature=CONFIDENCE_TEMPERATURE if zoom else 1.0
+            )
+            suggest_full_dom = zoom and raw_mass < CONFIDENCE_FALLBACK_THRESHOLD
+            confidence = round(raw_mass, 4)
             text, tokens = format_topk(_prompt_view(record), indices, self.tokenizer,
                                        _scaled_budget(len(indices)))
             full = matched_text_tokens(record, self.tokenizer, allow_overflow=v2)
         return ShortlistResult(candidates, text, record["n_act"], full, tokens, full / tokens,
-                               {**timing, "total_ms": _elapsed(start)})
+                               {**timing, "total_ms": _elapsed(start)},
+                               confidence=confidence, suggest_full_dom=suggest_full_dom)
 
 
 class HybridDOMAgent(DOMScout):
@@ -220,7 +254,7 @@ class HybridDOMAgent(DOMScout):
         record = _prepare(snapshot, goal, action_history, top_k)
         with self._lock:
             ranking = perf_counter()
-            candidates, indices = self._rank(record, top_k)
+            candidates, indices, _ = self._rank(record, top_k)
             rank_ms = _elapsed(ranking)
             reading = perf_counter()
             budget = _scaled_budget(len(indices), self.reader.cfg["topk_budget"],

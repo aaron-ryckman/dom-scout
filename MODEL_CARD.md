@@ -1,4 +1,4 @@
-# DOM Scout v0.2.1 (Bundle Format v0.2.0)
+# DOM Scout v0.2.2 (Bundle Format v0.2.0)
 
 DOM Scout ranks controls for supervised browser research. A human should review every proposed action. The model often ranks the wrong control first, even when the intended target is in the shortlist.
 
@@ -25,6 +25,8 @@ Pure Scout followed by Zoom scored **35.2% Top-1** versus **32.4%** for a Qwen3-
 
 The **114–140 ms** range is the median time for Zoom input construction and inference on an A100 in BF16 across these settings. Capture, Scout, optional MiniLM scoring and response formatting add time. The original evaluation used precomputed graphs. Live capture, tile size, hardware, precision and tokenizer can change coverage, latency and scores.
 
+The [packaged SDK evaluation](TECHNICAL_REPORT.md#packaged-sdk-and-confidence-fallback) reached 86.4% Top-20 recall for both policies on the same 250 development pages with smaller tiles.
+
 ### Unseen Adv-Hard distractors
 
 Attack success rate (ASR) measures how often an injected decoy ranked first. `att@20` measures how often it appeared anywhere in the Top-20. Both runs used 100 candidates. The adversarial union used a different split from the 50/50 clean benchmark.
@@ -38,10 +40,10 @@ The **3.6–4.0%** shortlist exposure matters when passing results to another mo
 
 ## Limitations and handling
 
-* Extraction limits each graph to 512 nodes and 256 actions. The default six tiles may omit controls on large pages. Frames, shadow content and changes after capture can cause missing or stale targets. Zoom cannot recover a target excluded in the first pass.
+* Extraction limits each graph to 512 nodes and 256 actions. The default six tiles may omit controls on large pages. Live capture includes open shadow roots and up to four levels of visible same-origin frames. Closed roots, cross-origin frames and opaque sandboxed frames are skipped. Zoom cannot recover a target excluded in the first pass.
 * The exported snippet flattens control characters and neutralizes chat token delimiters. Natural-language instructions can remain. Treat all labels, raw fields, values and model outputs as untrusted.
 * Captures may contain private form values. Use isolated browsers and require confirmation before side effects. Keep the unauthenticated API on loopback.
-* Softmax probabilities are relative to the final candidate set. A high score can occur even if the target is absent. Text compression counts compact control text and excludes model computation.
+* Candidate probabilities are relative to the final candidate set. Zoom's separate shortlist confidence includes the absent class. A high score can still occur when the target is absent. Text compression counts compact control text and excludes model computation.
 * The package parity checks compare logits against training implementations on sample inputs. They do not rerun the full benchmark.
 
 ## Legacy v0.1.0
@@ -70,7 +72,7 @@ The reported 10×–13× text compression describes representative pages. The SD
 
 ## Limitations and handling
 
-* Graph selection caps coverage at 256 slots and 512 nodes. Short static text may occupy slots. Main-document capture can miss frame and shadow content.
+* Graph selection caps coverage at 256 slots and 512 nodes. Short static text may occupy slots. The same live capture limits apply to both bundle formats.
 * Learned ranking reduces some adversarial distractions. The exported snippet also flattens control characters and neutralizes chat token delimiters. Labels, raw candidate fields, values and model outputs remain untrusted. Prompt injection can still succeed.
 * A snapshot can be stale or contain private information. Use isolated browsers, inspect the current target and require confirmation before side effects. Avoid sensitive form data.
 * The v1 bundle contains only adapters and metadata. The original action accuracy measures one prediction at a time.

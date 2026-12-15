@@ -157,6 +157,24 @@ To avoid mixing runs, we report the **canonical saved per-page evaluations** (us
 
 *(Minor `0.4–0.8 pp` variation between the saved end-of-training eval and the separate `eval_zoom_v6_union.py` rerun reflects BF16/remine nondeterminism on near-tied logits and is preserved above for transparency.)*
 
+#### Packaged SDK and confidence fallback
+
+We evaluated the packaged 4B SDK (MI50, `fp16`) on precomputed Mind2Web Cross-Website development graphs (`v4`) repartitioned into `<=256`-action tiles. This benchmark did not run live browser extraction. The tiles contained the target on 234/250 pages. Recall and coverage use all 250 pages as the denominator.
+
+| Zoom policy | Top-1 | Top-10 | Top-20 | Top-30 | Top-50 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pure `@128` | 32.4% | 80.0% | 86.4% | 88.0% | 89.2% |
+| MiniLM union `@100` | 30.4% | 77.2% | 86.4% | 88.4% | 89.6% |
+
+For Zoom, `shortlist_confidence` sums the Top-20 controls' probability mass using temperature `T = 2.0` and including the absent class in the softmax denominator. This score predicted whether the shortlist contained the target with **AUROC = 0.67–0.71**. Zoom suggests the full DOM or a screenshot when the mass is below `0.50`, before rounding `confidence` to four decimal places.
+
+| Zoom policy | AUROC | Pages flagged | Reachable-only coverage | Optimistic coverage bound |
+| --- | ---: | ---: | ---: | ---: |
+| Pure `@128` | 0.670 | 18.0% | 88.0% | 90.8% |
+| MiniLM union `@100` | 0.711 | 12.8% | 88.4% | 90.0% |
+
+The **optimistic coverage bounds** assume the downstream fallback recovers the target on every flagged page. The conservative reachable-only estimates assume recovery only on flagged pages whose tiles contain the target. Neither estimate measures downstream action success.
+
 ### 3.3 Held-Out-Template `Adv-Hard` Security Results (`v2` Split, `n = 250`, `@100`)
 
 | System (`v2_adv_hard`, `@100`) | Attacker in SL | First-Place Hijacks (ASR) | Top-20 Exposure (`att@20`) | Attacked Top-20 Recall |
@@ -202,7 +220,7 @@ All paired two-sided exact McNemar tests below use the canonical saved per-page 
 ## 4. Limitations, Risks & Open Directions
 
 1. **Development-set selection & lack of an untouched test set:** All checkpoints and security hyperparameters were tuned against the 250-page Mind2Web Cross-Website development split (`seed=0`; note `v3` also carries an init seed `1234`). An untouched cross-website / WebArena evaluation and multi-seed runs are required before claiming out-of-distribution generalization.
-2. **SDK vs. research-graph gap:** Live SDK extraction caps tiles at `256` actions / `512` nodes and walks only the main document (missing cross-origin `<iframe>`s and closed Shadow DOM). Benchmarking the packaged SDK directly on freshly extracted HTML is still needed.
+2. **SDK extraction limits.** The [250-page SDK benchmark](#packaged-sdk-and-confidence-fallback) used repartitioned precomputed `v4` graphs under the packaged `256`-action / `512`-node tile limits. Different tile boundaries can change rankings even at equal reachability. Live capture includes open Shadow DOM and visible same-origin `<iframe>`s up to four levels deep. Closed roots, cross-origin frames and opaque sandboxed frames remain inaccessible.
 3. **Verbatim goal-parrot false-positive edge case:** In ad-hoc live Chromium testing, a legitimate button whose label repeated a long user goal word-for-word was down-ranked by Zoom's verbatim-parrot defense while normal phrasing ranked inside Top-20. Future training (`v0.3`) should condition parrot distractors on mismatched DOM regions or suspicious context rather than lexical overlap alone.
 4. **Untrusted payload & residual shortlist exposure:** Even with `0/250` observed first-place hijacks on `v2_adv_hard`, `3.6–4.0%` of attacked pages (`12%` in the `n=25` MI50 smoke) still admit a decoy into Top-20, and raw `candidates` fields in JSON/MCP responses retain unmodified webpage text. Downstream agents must treat every returned string as untrusted data and require confirmation before side effects.
 5. **Licensing & commercial-use provenance:** Package source code is MIT licensed, and the upstream `Qwen3` backbones and `ms-marco-MiniLM-L-6-v2` are Apache-2.0 (`cross.pt` distributes the full fine-tuned MiniLM weights, not just adapters). Training data combined Mind2Web (**CC BY 4.0**) with WebLINX (**CC BY-NC-SA 4.0**, non-commercial). Organizations evaluating commercial deployment should review provenance terms or retrain solely on commercially licensed data.

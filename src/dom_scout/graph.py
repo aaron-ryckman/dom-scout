@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_left
 from collections.abc import Sequence
 from html.parser import HTMLParser
 
@@ -84,7 +85,7 @@ def _norm(s: str) -> str:
 
 
 class _El:
-    __slots__ = ("tag", "attrs", "parent", "children", "order", "depth", "t0", "t1", "bbox")
+    __slots__ = ("tag", "attrs", "parent", "children", "order", "depth", "t0", "t1", "bbox", "scope")
 
     def __init__(self, tag, attrs, parent, order, depth, t0):
         self.tag = tag
@@ -96,6 +97,7 @@ class _El:
         self.t0 = t0
         self.t1 = t0
         self.bbox = None
+        self.scope = 0
 
 
 class _TreeBuilder(HTMLParser):
@@ -195,11 +197,29 @@ class _Page:
             attrs = dict(row["attrs"], backend_node_id=str(i))
             parent = root if row["parent"] < 0 else elements[row["parent"]]
             el = _El(row["tag"], attrs, parent, i, row["depth"], row["t0"])
+            el.scope = row.get("scope", 0)
             el.t1 = row["t1"]
             el.bbox = row["bb"]
             parent.children.append(el)
             elements.append(el)
-        return cls(elements, walk["chunks"])
+        chunks = walk["chunks"]
+        if "chunkScopes" in walk:
+            # Group text by tree so ancestor snippets exclude nested frames and shadow roots.
+            positions = {}
+            for i, scope in enumerate(walk["chunkScopes"]):
+                positions.setdefault(scope, []).append(i)
+            offsets = {}
+            grouped = []
+            for scope, indices in positions.items():
+                offsets[scope] = len(grouped)
+                grouped.extend(chunks[i] for i in indices)
+            for el in elements:
+                indices = positions.get(el.scope, ())
+                offset = offsets.get(el.scope, 0)
+                el.t0 = offset + bisect_left(indices, el.t0)
+                el.t1 = offset + bisect_left(indices, el.t1)
+            chunks = grouped
+        return cls(elements, chunks)
 
     def __init__(self, elements: list[_El], chunks: list[str]):
         self.els = elements
@@ -220,8 +240,13 @@ class _Page:
         self.id_index = {}
         for el in self.els:
             i = el.attrs.get("id")
-            if i and i not in self.id_index:
-                self.id_index[i] = el
+            if i:
+                self.id_index.setdefault((el.scope, i), el)
+
+    def label_target(self, el: _El) -> _El | None:
+        if el.tag == "label":
+            return self.id_index.get((el.scope, el.attrs.get("for")))
+        return None
 
     def text(self, el, cap=TEXT_CHAR_CAP) -> str:
         out, n = [], 0
@@ -566,7 +591,7 @@ def _keep_nodes(page: _Page, act: list[_El], max_nodes: int) -> tuple[list[_El],
         # semantic ancestors: wrapping labels, nearest row/listitem/cell, landmarks/forms/tables/lists
         p = el.parent
         first_item = True
-        while p is not None and p.tag != "#root":
+        while p is not None and p.tag != "#root" and p.scope == el.scope:
             if _ctx_role_ok(p):
                 r = _role(p)
                 if r == "label":
@@ -587,13 +612,12 @@ def _keep_nodes(page: _Page, act: list[_El], max_nodes: int) -> tuple[list[_El],
             for j in (i - 1, i + 1):
                 if 0 <= j < len(sibs):
                     s = sibs[j]
-                    if id(s) not in act_set and page.has_text(s) and not _is_interactive(s):
+                    if s.scope == el.scope and id(s) not in act_set and page.has_text(s) and not _is_interactive(s):
                         add_ctx(s, 4)
     for el in page.els:
-        if el.tag == "label" and el.attrs.get("for") in page.id_index:
-            tgt = page.id_index[el.attrs["for"]]
-            if id(tgt) in act_set:
-                add_ctx(el, 0)
+        tgt = page.label_target(el)
+        if tgt is not None and id(tgt) in act_set:
+            add_ctx(el, 0)
     for el in headings:
         add_ctx(el, 3 if _visible(el) else 5)
 
@@ -687,11 +711,9 @@ def _build_graph(page: _Page, act: list[_El], max_nodes: int, tokenizer, *, icon
     par_idx, children, depth, sib_idx, edges = _induced_tree(kept, kept_idx)
     label_for: dict[int, int] = {}
     for i, el in enumerate(kept):
-        if el.tag == "label" and el.attrs.get("for") in page.id_index:
-            tgt = page.id_index[el.attrs["for"]]
-            if id(tgt) in kept_idx:
-                label_for.setdefault(kept_idx[id(tgt)], i)
-    heading_pos = [i for i, el in enumerate(kept) if _role(el) == "heading" and page.has_text(el)]
+        tgt = page.label_target(el)
+        if tgt is not None and id(tgt) in kept_idx:
+            label_for.setdefault(kept_idx[id(tgt)], i)
 
     texts = []
     for el in kept:
@@ -709,24 +731,21 @@ def _build_graph(page: _Page, act: list[_El], max_nodes: int, tokenizer, *, icon
                 texts.append(page.text(el))
 
     nodes = []
-    hp = 0
-    last_heading = -1
+    headings: dict[int, int] = {}
     act_counter = 0
     for i, el in enumerate(kept):
-        while hp < len(heading_pos) and heading_pos[hp] < i:
-            last_heading = heading_pos[hp]
-            hp += 1
+        last_heading = headings.get(el.scope, -1)
         is_act = id(el) in act_set
         ctx_parts = []
         own = texts[i]
-        if last_heading >= 0 and last_heading != i:
+        if last_heading >= 0:
             ctx_parts.append(texts[last_heading][:60])
         if is_act:
             # nearest ancestor (<= 8 hops, full DOM) whose text adds something beyond the node's own text, e.g. the
             # row holding "Flight A" for a repeated "Select" button (a cell holding only the button is skipped)
             p = el.parent
             hops = 0
-            while p is not None and p.tag != "#root" and hops < 8:
+            while p is not None and p.tag != "#root" and p.scope == el.scope and hops < 8:
                 if (p.t1 - p.t0) > (el.t1 - el.t0):
                     snip = page.text(p, 100)
                     if _norm(snip.replace(own, " ") if own else snip):
@@ -737,7 +756,7 @@ def _build_graph(page: _Page, act: list[_El], max_nodes: int, tokenizer, *, icon
             lab_i = label_for.get(i)
             if lab_i is None:
                 q = par_idx[i]
-                while q >= 0:
+                while q >= 0 and kept[q].scope == el.scope:
                     if kept[q].tag == "label":
                         lab_i = q
                         break
@@ -757,6 +776,8 @@ def _build_graph(page: _Page, act: list[_El], max_nodes: int, tokenizer, *, icon
             geom = [0.0, 0.0, 0.0, 0.0, 0.0]
         geom += [min(depth[i] / 20.0, 1.0), min(sib_idx[i] / 20.0, 1.0), min(len(children[i]) / 20.0, 1.0)]
         role = _role(el)
+        if role == "heading" and page.has_text(el):
+            headings[el.scope] = i
         nodes.append({
             "node_idx": i,
             "backend_node_id": el.attrs.get("backend_node_id", ""),

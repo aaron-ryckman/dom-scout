@@ -6,8 +6,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from dom_scout import DOMNode, DOMScout, DOMSnapshot, HybridDOMAgent, ShortlistResult, cli, engine
-from dom_scout.engine import make_union_indices
+from dom_scout import Candidate, DOMNode, DOMScout, DOMSnapshot, HybridDOMAgent, ShortlistResult, cli, engine
+from dom_scout.engine import make_union_indices, shortlist_confidence
 from dom_scout.models import DOMScoutV4, build_zoom_sample, format_control, format_query
 from dom_scout.server import InputError, predict
 from dom_scout.weights import BACKBONE, BACKBONE_V2, FORMAT, FORMAT_V2, read_manifest
@@ -18,6 +18,43 @@ from test_weights_v2 import checkpoints
 class Tokenizer(CharTokenizer):
     def encode(self, text, add_special_tokens):
         return self(text, add_special_tokens)["input_ids"]
+
+
+def test_shortlist_result_legacy_and_new_wire_formats():
+    candidate = Candidate(1, "2", "button", "Go", "", 0.9, 2.0, True, None)
+    legacy = ShortlistResult([candidate], "Go", 3, 24, 6, 4.0, {})
+    assert legacy.confidence is None and legacy.suggest_full_dom is False
+    payload = legacy.to_dict()
+    del payload["confidence"], payload["suggest_full_dom"]
+    assert ShortlistResult.from_dict(payload) == legacy
+    payload.update(confidence=0.125, suggest_full_dom=True)
+    parsed = ShortlistResult.from_dict(payload)
+    assert parsed.candidates == [candidate]
+    assert json.loads(parsed.to_json()) == payload
+    assert ShortlistResult.from_dict({**payload, "future_field": 42}) == parsed
+
+
+def test_shortlist_confidence():
+    assert shortlist_confidence(torch.empty(0), 1) == 0.0
+    assert shortlist_confidence(torch.ones(2), 0) == 0.0
+    # Half precision alone would round 2/3 to 0.6665.
+    assert shortlist_confidence(torch.zeros(2, dtype=torch.float16), 20) == 0.6667
+    assert shortlist_confidence(torch.tensor([-1.0]), 1) == 0.3775
+    logits = torch.tensor([-2.0, 0.0, -1.0])
+    assert shortlist_confidence(logits, 1, has_absent=False, temperature=1.0) == 0.6652
+    assert shortlist_confidence(logits, 10, has_absent=False) == 1.0
+    assert logits.tolist() == [-2.0, 0.0, -1.0]
+
+
+def test_shortlist_confidence_rejects_invalid_inputs():
+    with pytest.raises(ValueError, match="top_k"):
+        shortlist_confidence(torch.ones(2), -1)
+    for temperature in (0.0, -1.0, float("nan"), float("inf"), -float("inf")):
+        with pytest.raises(ValueError, match="temperature"):
+            shortlist_confidence(torch.ones(2), 1, temperature=temperature)
+    for value in (float("nan"), float("inf"), -float("inf")):
+        with pytest.raises(ValueError, match="logits"):
+            shortlist_confidence(torch.tensor([0.0, value]), 1)
 
 
 def test_zoom_water_filling_and_offsets():
@@ -117,6 +154,53 @@ def bundle(tmp_path, capsys):
     return root
 
 
+def _assert_original_ranking(result, logits, local_indices, action_indices):
+    # Four controls, a character tokenizer, and the original candidate-only softmax.
+    probs = logits.softmax(-1).tolist()
+    ids = ["2", "1", "3", "4"]
+    assert result.candidates == [
+        Candidate(i, ids[i], "button", f"Item {ids[i]}", "", probs[j], float(logits[j]), True, None)
+        for j, i in zip(local_indices, action_indices)
+    ]
+    text = "Candidate elements:" + "".join(
+        f'\n- e{i} button "Item {ids[i]}"' for i in sorted(action_indices)
+    )
+    assert result.shortlist_text == text
+    assert result.matched_full_text_tokens == 133 and result.shortlist_tokens == len(text)
+    assert result.compression_ratio == 133 / len(text)
+
+
+@pytest.mark.parametrize("union", [False, True])
+def test_zoom_confidence_preserves_stable_ranking(models, bundle, union):
+    agent = DOMScout(bundle, device="cpu", use_union=union, top_m=3)
+    logits = torch.tensor([-2.0, -2.0, -1.0])
+    agent.zoom.score.side_effect = None
+    agent.zoom.score.return_value = logits, torch.zeros(3)
+    result = agent.shortlist([_snapshot([2, 1]), _snapshot([3, 4])], "Go", top_k=2)
+    # The first tied slot wins. Rank order differs from capture order.
+    _assert_original_ranking(result, logits, [2, 0], [2, 1])
+    assert result.confidence == 0.416 and result.suggest_full_dom is True
+
+
+def test_zoom_fallback_threshold_is_strict(models, bundle):
+    agent = DOMScout(bundle, device="cpu")
+    result = agent.shortlist(_snapshot([1]), "Go")
+    assert result.confidence == 0.5 and result.suggest_full_dom is False
+    # At T=2, this rounds to the same displayed confidence but falls below the threshold.
+    agent.zoom.score.side_effect = None
+    agent.zoom.score.return_value = torch.tensor([-0.0002]), torch.zeros(3)
+    result = agent.shortlist(_snapshot([1]), "Go")
+    assert result.confidence == 0.5 and result.suggest_full_dom is True
+
+
+def _assert_scout_confidence(agent):
+    result = agent.shortlist(_snapshot([2, 1, 3, 4]), "Go", top_k=2)
+    _assert_original_ranking(result, torch.tensor([-2., -1., -3., -4.]), [1, 0], [1, 0])
+    assert result.confidence == 0.8808 and result.suggest_full_dom is False
+    low = agent.shortlist(_snapshot([""] * 4), "Go", top_k=1)
+    assert low.confidence == 0.25 and low.suggest_full_dom is False
+
+
 @pytest.mark.parametrize("union,count,budget", [(False, 128, 1920), (True, 100, 1536)])
 def test_tiled_engine_and_sanitization(models, bundle, union, count, budget):
     base, zoom, cross = models
@@ -146,6 +230,7 @@ def test_tiled_engine_and_sanitization(models, bundle, union, count, budget):
 def test_scout_only_and_validation(models, bundle):
     _, zoom, cross = models
     agent = DOMScout(bundle, device="cpu", mode="scout")
+    _assert_scout_confidence(agent)
     assert not zoom.called and not cross.called
     assert set(agent.weights_sha256) == {"scout.pt"}
     snap = _snapshot(range(22))
@@ -194,8 +279,16 @@ def test_legacy_auto(monkeypatch, tmp_path, command, expected):
     monkeypatch.setattr(engine, "HybridTextReader", Mock())
     agent = cli.load_engine(args)
     assert agent.format == FORMAT and agent.mode == expected
+    _assert_scout_confidence(agent)
     assert load.call_args.args[0] == BACKBONE
     assert len(agent.shortlist(_snapshot(range(20)), "Go").candidates) == 15
+    if expected == "hybrid":
+        agent.reader.cfg = {"topk_budget": 256}
+        agent.reader.predict.return_value = ("CLICK", 1, "", "CLICK e1", 32)
+        snap = _snapshot([2, 1, 3, 4])
+        step = agent.step(snap, "Go", top_k=2)
+        assert step.stage1_topk == [0, 1] and step.element.act_idx == 1
+        assert step.candidates_top10 == agent.shortlist(snap, "Go", top_k=2).candidates
 
 
 @pytest.mark.parametrize("options", [

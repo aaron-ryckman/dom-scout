@@ -75,6 +75,8 @@ def _body():
 
 def _check_predictions(shortlist, step=None):
     ranked = ShortlistResult.from_dict(shortlist)
+    assert 0.0 <= shortlist["confidence"] <= 1.0
+    assert shortlist["suggest_full_dom"] is (step is None and ranked.confidence < 0.50)
     assert ranked.n_act_slots == len(ranked.candidates) == 2
     assert {c.backend_node_id for c in ranked.candidates} == {"20", "21"}
     assert sum(c.prob for c in ranked.candidates) == pytest.approx(1.0)
@@ -182,6 +184,7 @@ def test_mcp_negotiation(version, mode):
     assert session.dispatch(_rpc(None, "notifications/initialized")) is None
     tools = session.dispatch(_rpc(1, "tools/list"))["result"]["tools"]
     assert [tool["name"] for tool in tools] == ["dom_scout_shortlist"]
+    assert all(field in tools[0]["description"] for field in ("confidence", "suggest_full_dom"))
     assert session.dispatch(_rpc(2, "tools/call", name="dom_scout_step"))["error"]["code"] == -32602
     assert session.dispatch(_rpc(3, "unsupported"))["error"]["code"] == -32601
 

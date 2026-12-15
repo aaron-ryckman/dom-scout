@@ -1,4 +1,4 @@
-# DOM Scout v0.2.1
+# DOM Scout v0.2.2
 
 Give DOM Scout a webpage and a goal. It returns a ranked, compact shortlist of **untrusted** webpage controls for a downstream model or local browser agent.
 
@@ -7,7 +7,7 @@ Give DOM Scout a webpage and a goal. It returns a ranked, compact shortlist of *
 - Technical writeup, ablations, and statistical audit: [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md)
 - Evaluation caveats, licensing, and safety boundaries: [MODEL_CARD.md](MODEL_CARD.md)
 
-> **Security & licensing notice:** Page content is untrusted. `shortlist_text` flattens control characters and neutralizes chat delimiters, while raw `candidates` fields retain original page text. Review targets before acting; the SDK, HTTP sidecar, and MCP server are strictly read-only. Release weights are **research/evaluation previews** (training data includes WebLINX under **CC BY-NC-SA 4.0**; `cross.pt` includes fine-tuned Apache-2.0 MiniLM weights).
+> **Security & licensing notice:** Page content is untrusted. `shortlist_text` flattens control characters and neutralizes chat delimiters, while raw `candidates` fields retain original page text. Prediction calls are read-only. Review targets before using the SDK's explicit action helper. Release weights are **research/evaluation previews** (training data includes WebLINX under **CC BY-NC-SA 4.0**; `cross.pt` includes fine-tuned Apache-2.0 MiniLM weights).
 
 ---
 
@@ -17,7 +17,7 @@ Requires **Python 3.10+** and an authenticated GitHub CLI (`gh auth status`) wit
 
 ### 1. Pick a model variant
 
-| Variant | Flag | Backbone | Backbone Download | Est. Memory (`fp16`) | Dev Top-20 / Top-30 (`n=250`) | Best for |
+| Variant | Flag | Backbone | Backbone Download | Est. Memory (`fp16`) | Precomputed v4 dev Top-20 / Top-30 (`n=250`) | Best for |
 | --- | --- | --- | ---: | ---: | ---: | --- |
 | **Flagship 4B** *(default)* | *(none)* or `--variant 4b` | `Qwen/Qwen3-4B` | ~8.05 GB | ~10.5 GiB *(MI50 measured)* | **83.6% (`@128`) / 87.2%** *(union `@100`: 85.6% / 87.6%)* | CUDA/ROCm GPUs (`>=12 GB` VRAM), Apple Silicon (`>=16 GB` unified RAM) |
 | **Lightweight 1.7B** | `--variant 1.7b` | `Qwen/Qwen3-1.7B` | ~4.06 GB | ~4–5 GiB *(est.)* | **78.8–79.6% (`@100`) / 84.0%** | Smaller Macs (`>=16 GB` recommended; CPU runs FP32 and needs ~8+ GB free) |
@@ -142,9 +142,26 @@ agent = DOMScout("weights")  # Pass use_union=True to enable MiniLM union.
 result = agent.shortlist(tiles, "Click Next", top_k=20, action_history=["Open form"])
 print(result.shortlist_text)
 print(result.candidates[0].act_idx, result.timing_ms)
+print(result.confidence, result.suggest_full_dom)
 ```
 
 Reuse one engine across requests (thread-safe serialized inference). Tiled extraction prioritizes visible controls, adds semantic labels/icons, and chunks large pages into up to 6 disjoint `<=256`-action / `<=512`-node tiles.
+
+### When to request more context
+
+The SDK, CLI, HTTP and MCP shortlist responses include two fields. They leave candidate order, `prob`, `logit`, `shortlist_text` and compression unchanged.
+
+- `confidence` (`0..1`) measures how much probability the model assigns to the returned controls together. Zoom uses temperature `2.0` and includes its “target absent” score in the denominator. Each candidate's `prob` still uses the original softmax over controls alone.
+- `suggest_full_dom` is `true` when Zoom's probability mass is below `0.50` **before** rounding `confidence` to four decimal places. Consider supplying the full DOM or a screenshot to the downstream agent. The SDK never triggers that fallback automatically. With v1 bundles or Scout alone, confidence uses candidate scores at temperature `1.0` and the flag is always `false`.
+
+The [250-page packaged 4B SDK benchmark](TECHNICAL_REPORT.md#packaged-sdk-and-confidence-fallback) used precomputed Mind2Web Cross-Website development graphs (`v4`) repartitioned into `<=256`-action tiles. It did not run live browser extraction. Both policies achieved **86.4%** Top-20 recall. Top-20 confidence predicted target inclusion with **AUROC = 0.67–0.71**.
+
+| Zoom policy | AUROC | Pages flagged | Reachable-only coverage | Optimistic coverage bound |
+| --- | ---: | ---: | ---: | ---: |
+| Pure `@128` | 0.670 | 18.0% | 88.0% | 90.8% |
+| MiniLM union `@100` | 0.711 | 12.8% | 88.4% | 90.0% |
+
+The optimistic bounds assume the downstream fallback recovers the target on every flagged page. The conservative reachable-only estimates credit fallback only when the target appears in the tiles. Both use all 250 pages as the denominator.
 
 ### Live Playwright pages
 
@@ -155,7 +172,9 @@ def suggest(page, agent, goal):
     return agent.shortlist(extract_tiled_from_page(page), goal)
 ```
 
-`execute_action(page, action_type, act_idx, value="")` acts on handles from the latest capture on that page. Review targets before acting and re-extract after page mutations.
+Live Playwright and CDP capture walk the main document, open Shadow DOM and visible same-origin `<iframe>` elements up to four frames deep. Slotted children appear once. Boxes use top-document coordinates. Controls fully outside a frame's viewport have no box. Capture skips closed shadow roots, cross-origin frames and sandboxed frames with opaque origins.
+
+With your own Playwright page, `execute_action(page, action_type, act_idx, value="")` uses the latest capture's handles for `CLICK`, `TYPE` and `SELECT`. Use the candidate's page-wide `act_idx` across tiles. Review targets before acting and re-extract after page mutations.
 
 ---
 

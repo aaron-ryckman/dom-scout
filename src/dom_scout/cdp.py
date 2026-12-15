@@ -1,14 +1,16 @@
 """Synchronous Playwright capture and explicit actions on the latest snapshot.
 
-Only the main document is walked. Backend IDs are walk positions, valid for
-one capture. A prediction never triggers an action on its own.
+Capture walks the main document, open shadow roots and visible same-origin
+iframes up to four levels deep. Closed shadow roots and cross-origin frames
+are skipped. Backend IDs are walk positions valid for one capture. A prediction
+never triggers an action on its own.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from contextlib import closing
+from contextlib import ExitStack, closing
 from http.client import HTTPConnection, HTTPException
 from urllib.parse import urlsplit
 
@@ -31,8 +33,30 @@ _WALK_JS = r"""
   ]);
   if (tiled) fields.add('class');
   const sx = window.scrollX, sy = window.scrollY;
-  const els = [], refs = [], chunks = [];
-  function walk(el, parent, depth, skip) {
+  const els = [], refs = [], chunks = [], chunkScopes = [];
+  const seenDocs = new Set([document]);
+  let nextScope = 0;
+  // Bound additional subtrees without truncating the main light DOM.
+  let extraLeft = 100000;
+  function walkChildren(root, parent, depth, skip, frame, scope) {
+    for (const c of root.childNodes) {
+      if (scope && !extraLeft) break;
+      if (c.nodeType === 3 && !skip) {
+        const s = c.data.replace(/\s+/g, ' ').trim();
+        if (s) {
+          chunks.push(s);
+          chunkScopes.push(scope);
+        }
+      } else if (c.nodeType === 1) {
+        walk(c, parent, depth, skip, frame, scope);
+      }
+    }
+  }
+  function walk(el, parent, depth, skip, frame, scope) {
+    if (scope) {
+      if (!extraLeft || depth > 1024) return;
+      --extraLeft;
+    }
     const tag = el.localName, attrs = {};
     for (const a of el.attributes) {
       if (!fields.has(a.name)) continue;
@@ -46,30 +70,54 @@ _WALK_JS = r"""
     }
     if (tag === 'option') attrs.option_selected = String(el.selected);
     if (el.disabled === true) attrs.disabled = '';
-    let bb = null;
+    let bb = null, r;
     if (!skip) {
-      const r = el.getBoundingClientRect();
+      r = el.getBoundingClientRect();
+      const x = frame.ox + r.x, y = frame.oy + r.y;
       if (r.width > 0 && r.height > 0 &&
+          (frame.depth === 0 || (
+            Math.max(x, frame.left) < Math.min(x + r.width, frame.right) &&
+            Math.max(y, frame.top) < Math.min(y + r.height, frame.bottom))) &&
           (!el.checkVisibility || el.checkVisibility({opacityProperty: true, visibilityProperty: true}))) {
-        bb = [r.x + sx, r.y + sy, r.width, r.height];
+        bb = [x + sx, y + sy, r.width, r.height];
       }
     }
     const i = els.length;
     els.push({tag, attrs, parent, depth, t0: chunks.length, t1: 0, bb});
+    if (scope !== 0) els[i].scope = scope;
     refs.push(el);
     skip = skip || skipTags.has(tag);
-    for (const c of el.childNodes) {
-      if (c.nodeType === 3 && !skip) {
-        const s = c.data.replace(/\s+/g, ' ').trim();
-        if (s) chunks.push(s);
-      } else if (c.nodeType === 1) {
-        walk(c, i, depth + 1, skip);
+    walkChildren(el, i, depth + 1, skip, frame, scope);
+    // Slotted elements were already visited as light DOM children.
+    const shadow = el.shadowRoot;
+    if (shadow && shadow.host === el) {
+      walkChildren(shadow, i, depth + 1, skip, frame, ++nextScope);
+    }
+    if (tag === 'iframe' && !skip && bb !== null && frame.depth < 4) {
+      const fw = el.clientWidth, fh = el.clientHeight;
+      let doc = null;
+      if (fw > 0 && fh > 0) {
+        try { doc = el.contentDocument; } catch (_) {}
+      }
+      if (doc && doc.documentElement && !seenDocs.has(doc)) {
+        seenDocs.add(doc);
+        const fx = frame.ox + r.x + (el.clientLeft || 0);
+        const fy = frame.oy + r.y + (el.clientTop || 0);
+        // Intersect nested content boxes in top viewport coordinates.
+        walk(doc.documentElement, i, depth + 1, false, {
+          ox: fx, oy: fy, depth: frame.depth + 1,
+          left: Math.max(frame.left, fx), top: Math.max(frame.top, fy),
+          right: Math.min(frame.right, fx + fw), bottom: Math.min(frame.bottom, fy + fh)
+        }, ++nextScope);
       }
     }
     els[i].t1 = chunks.length;
   }
-  walk(document.documentElement, -1, 0, false);
-  const data = JSON.stringify({els, chunks, url: location.href, title: document.title, website: location.host});
+  walk(document.documentElement, -1, 0, false, {
+    ox: 0, oy: 0, depth: 0, left: -Infinity, top: -Infinity, right: Infinity, bottom: Infinity
+  }, 0);
+  const data = JSON.stringify({els, chunks, chunkScopes: nextScope ? chunkScopes : undefined,
+                               url: location.href, title: document.title, website: location.host});
   return {data, refs};
 }
 """
@@ -186,21 +234,31 @@ def execute_action(page, action_type: str, act_idx: int, value: str = "", timeou
     count = getattr(page, "_dom_scout_target_count", DEFAULT_MAX_ACT)
     if targets is None or type(act_idx) is not int or not 0 <= act_idx < count:
         raise ValueError("Expected a target from a live capture on this page")
-    handle = targets.get_property(str(act_idx))
-    try:
+    with ExitStack() as handles:
+        handle = targets.get_property(str(act_idx))
+        handles.callback(handle.dispose)
         target = handle.as_element()
-        if target is None or not target.evaluate("el => el.isConnected"):
+        if target is None:
+            raise ValueError("Missing or stale target")
+        # The walk creates handles in the main frame. Playwright hit-tests
+        # clicks in the handle's frame, so adopt the exact node in its owner.
+        if not target.evaluate("el => el.ownerDocument === document"):
+            owner = target.owner_frame()
+            if owner is None or owner == page.main_frame:
+                raise ValueError("Missing or stale target")
+            local = owner.evaluate_handle("el => el", target)
+            handles.callback(local.dispose)
+            target = local.as_element()
+        if target is None or not target.evaluate("el => el.isConnected && el.ownerDocument === document"):
             raise ValueError("Missing or stale target")
         tag = target.evaluate("el => el.localName")
         if tag == "option" and action in {"SELECT", "CLICK"}:
             parent = target.evaluate_handle("el => el.closest('select')")
-            try:
-                select = parent.as_element()
-                if select is None or not select.is_visible():
-                    raise ValueError("Option has no visible select control")
-                select.select_option(element=target, timeout=timeout_ms)
-            finally:
-                parent.dispose()
+            handles.callback(parent.dispose)
+            select = parent.as_element()
+            if select is None or not select.is_visible():
+                raise ValueError("Option has no visible select control")
+            select.select_option(element=target, timeout=timeout_ms)
         elif not target.is_visible():
             raise ValueError("Target is hidden")
         elif action == "TYPE":
@@ -213,5 +271,3 @@ def execute_action(page, action_type: str, act_idx: int, value: str = "", timeou
                 target.select_option(value=value, timeout=timeout_ms)
         else:
             target.click(timeout=timeout_ms)
-    finally:
-        handle.dispose()
