@@ -111,11 +111,17 @@ Call `dom_scout_shortlist` with `{"cdp_url": "http://127.0.0.1:9222", "goal": "<
 
 ## Configurations & Budgets
 
-| v2 configuration | Controls sent to Zoom | Zoom token budget |
-| --- | ---: | ---: |
-| Default, `--mode zoom` | Up to 128 from Scout | 1,920 |
-| `--union` *(requires `cross.pt`)* | 50 from Scout, then up to 50 unseen MiniLM hits | 1,536 |
-| `--mode scout` | Single pass over all captured controls | — |
+Each v2 release archive bundles three components so you can choose pure single-backbone mode (default) or `--union`:
+
+- **Pass 1 — `scout.pt` (DOM Port Scout v4):** Encodes the full DOM tree (roles, layout/geometry, state flags, typed parent/sibling/label edges, and pooled text embeddings) into one continuous vector per control to draft the Top-100/128 candidates.
+- **Pass 1 optional helper — `cross.pt` (`22M` MiniLM cross-encoder, only loaded with `--union`):** A fine-tuned 22M-parameter `ms-marco-MiniLM-L-6-v2` model (+ structural MLP) that scores `(goal, control)` pairs directly as text. Because Scout excels at page structure while MiniLM catches exact lexical phrasing, `--union` takes **50 picks from Scout + up to 50 unseen picks from MiniLM** (= 100 candidates total) before Pass 2 — lifting Pass-1 recall from `88.4%` to `91.2%` (`+2 pp` dev Top-20, `~91 MB` extra download, `~72 ms` p50 on A100).
+- **Pass 2 — `zoom.pt` (Parallel `<SLOT>` Zoom v6, always on in default `--mode zoom`):** The main listwise reranker. Shares the **exact same frozen Qwen3 backbone** as Scout (zero duplicate backbone memory), packs bounded text spans for all 100–128 shortlisted controls into one non-generative forward pass, compares them jointly via a 2-layer bidirectional ranker, and suppresses prompt-injection decoys.
+
+| v2 configuration | Models loaded | Controls sent to Zoom | Zoom token budget |
+| --- | --- | ---: | ---: |
+| **Default (`--mode zoom`)** | Qwen3 only (`scout.pt` + `zoom.pt`) | Up to 128 from Scout | 1,920 |
+| **Optional `--union`** *(requires `cross.pt`)* | Qwen3 + `22M` MiniLM (`cross.pt`) | 50 from Scout + up to 50 unseen MiniLM hits | 1,536 |
+| **Fast single-pass (`--mode scout`)** | Qwen3 (`scout.pt` only) | — *(returns Scout ranking directly)* | — |
 
 `--top-m` changes the Zoom input budget (`1–256`). Budgets up to `100` use `1,536` tokens; larger budgets use `1,920`. Union reserves half for Scout and fills any remaining space from Scout if MiniLM runs short. `top_k` controls how many results are returned (v2 default: `20`).
 
