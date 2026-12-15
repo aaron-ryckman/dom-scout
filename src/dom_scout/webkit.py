@@ -19,6 +19,10 @@ from .types import DOMSnapshot
 
 MAX_WALK_BYTES = 32 * 1024 * 1024
 MAX_WALK_ELEMENTS = 500_000
+MAX_WALK_CHUNKS = 250_000
+# Graph features follow parent chains, so the real ancestry depth is bounded, not the declared one.
+MAX_WALK_DEPTH = 1024
+MAX_WALK_COORD = 1e9
 MAX_TAG_CHARS = 128
 # Attributes the walk script records. Unknown names are dropped, never read.
 WALK_ATTRS = frozenset({
@@ -47,7 +51,8 @@ def extract_from_walk(walk_payload: str | bytes | dict, *, tiled: bool = True, m
 
     With tiled=True, max_act is the tile size and the result is a list of up to
     max_tiles snapshots. The payload is limited to 32 MiB: encoded bytes for a
-    string, total string characters for a dict. Raises ValueError on malformed input.
+    string, total string characters for a dict. It may hold at most 250,000 text
+    chunks and nest 1024 levels deep. Raises ValueError on malformed input.
     """
     if type(tiled) is not bool:
         raise ValueError("tiled must be a boolean")
@@ -111,6 +116,11 @@ def _index(value, low, high) -> bool:
     return type(value) is int and low <= value <= high
 
 
+def _coord(value) -> bool:
+    # Compare magnitude first: math.isfinite raises OverflowError on huge ints.
+    return type(value) in (int, float) and abs(value) <= MAX_WALK_COORD and math.isfinite(value)
+
+
 def _validate_walk(walk: dict) -> dict:
     """Copy the fields _Page.from_walk reads, after checking every index it follows."""
     els, chunks = walk.get("els"), walk.get("chunks")
@@ -118,6 +128,8 @@ def _validate_walk(walk: dict) -> dict:
         raise ValueError("Walk requires els and chunks lists")
     if len(els) > MAX_WALK_ELEMENTS:
         raise ValueError("Walk has too many elements")
+    if len(chunks) > MAX_WALK_CHUNKS:
+        raise ValueError("Walk has too many text chunks")
     budget = MAX_WALK_BYTES
     for chunk in chunks:
         if not isinstance(chunk, str):
@@ -133,7 +145,7 @@ def _validate_walk(walk: dict) -> dict:
     if scopes is not None and (not isinstance(scopes, list) or len(scopes) != len(chunks)
                                or not all(_index(s, 0, MAX_WALK_ELEMENTS) for s in scopes)):
         raise ValueError("chunkScopes must list one scope per chunk")
-    rows = []
+    rows, depths = [], []
     for i, row in enumerate(els):
         if not isinstance(row, dict):
             raise ValueError("Walk elements must be objects")
@@ -149,12 +161,16 @@ def _validate_walk(walk: dict) -> dict:
             budget -= len(name) + len(value)
             if name in WALK_ATTRS:
                 clean[name] = value
-        if not _index(row.get("parent"), -1, i - 1) or not _index(row.get("depth"), 0, MAX_WALK_ELEMENTS):
+        if not _index(row.get("parent"), -1, i - 1) or not _index(row.get("depth"), 0, MAX_WALK_DEPTH):
             raise ValueError("Invalid walk element parent or depth")
+        # Parents precede children, so each element's real depth is known here.
+        depth = 0 if row["parent"] < 0 else depths[row["parent"]] + 1
+        if depth > MAX_WALK_DEPTH or depth != row["depth"]:
+            raise ValueError("Invalid walk element parent or depth")
+        depths.append(depth)
         if not _index(row.get("t0"), 0, len(chunks)) or not _index(row.get("t1"), row["t0"], len(chunks)):
             raise ValueError("Invalid walk element text range")
-        if bb is not None and not (isinstance(bb, list) and len(bb) == 4 and all(
-                type(v) in (int, float) and math.isfinite(v) and abs(v) <= 1e9 for v in bb)):
+        if bb is not None and not (isinstance(bb, list) and len(bb) == 4 and all(map(_coord, bb))):
             raise ValueError("Invalid walk element box")
         scope = row.get("scope", 0)
         if not _index(scope, 0, MAX_WALK_ELEMENTS):

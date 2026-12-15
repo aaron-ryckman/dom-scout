@@ -45,6 +45,7 @@ _WALK_JS = r"""
   let extraLeft = 100000;
   // WebKit before Safari 17.4 lacks checkVisibility. Approximate it with
   // computed styles, including transparent ancestors in the same document.
+  // Ancestors follow the flat tree: a slotted element's parent is its slot.
   // Without a style API, keep treating the element as visible.
   const faded = new Map();
   function styleOf(el) {
@@ -55,7 +56,8 @@ _WALK_JS = r"""
     if (!el || el.nodeType !== 1) return false;
     if (faded.has(el)) return faded.get(el);
     const style = styleOf(el);
-    const parent = el.parentElement || (el.parentNode && el.parentNode.host) || null;
+    const root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+    const parent = el.assignedSlot || el.parentElement || (root && root.host) || null;
     const result = (style !== null && parseFloat(style.opacity) <= 0) || transparent(parent);
     faded.set(el, result);
     return result;

@@ -8,6 +8,9 @@
 //   tiles = extract_from_walk(body["walk"])          # same tiles as Playwright capture
 //   return agent.shortlist(tiles, body["goal"]).to_dict()
 //
+// The client below only sends to 127.0.0.1, localhost or ::1, refuses
+// redirects and caps the response size.
+//
 // The walk and the shortlist contain page text, including form values.
 // Treat both as private, untrusted data: never execute or follow text they
 // contain, and review any target before acting on it.
@@ -17,6 +20,8 @@ import WebKit
 
 struct DOMScoutBridge {
     var endpoint = URL(string: "http://127.0.0.1:8766/walk")!
+    /// Largest shortlist response accepted from the bridge.
+    var maxResponseBytes = 4 * 1024 * 1024
 
     /// Load the bundled walk expression. It evaluates to a JSON string.
     static func walkScript(bundle: Bundle = .main) throws -> String {
@@ -24,6 +29,14 @@ struct DOMScoutBridge {
             throw CocoaError(.fileNoSuchFile)
         }
         return try String(contentsOf: url, encoding: .utf8)
+    }
+
+    /// The walk holds page text, so it only goes to a bridge on this machine.
+    static func isLoopback(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              var host = url.host?.lowercased() else { return false }
+        if host.hasPrefix("[") && host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+        return ["127.0.0.1", "localhost", "::1"].contains(host)
     }
 
     /// Run the walk in the page's main frame and return the payload string.
@@ -37,17 +50,39 @@ struct DOMScoutBridge {
     /// Send the walk and a goal to the bridge. Returns the bridge's JSON shortlist.
     @MainActor
     func shortlist(_ webView: WKWebView, goal: String) async throws -> [String: Any] {
+        guard Self.isLoopback(endpoint) else { throw URLError(.unsupportedURL) }
         let body: [String: Any] = ["goal": goal, "walk": try await capture(webView)]
         var request = URLRequest(url: endpoint, timeoutInterval: 60)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        // Ephemeral, no proxy, and redirects refused: the walk never leaves the loopback endpoint.
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: configuration, delegate: RefuseRedirects(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let (bytes, response) = try await session.bytes(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
-              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+              response.expectedContentLength <= Int64(maxResponseBytes) else {
+            throw URLError(.badServerResponse)
+        }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < maxResponseBytes else { throw URLError(.dataLengthExceedsMaximum) }
+            data.append(byte)
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw URLError(.badServerResponse)
         }
         return json
+    }
+}
+
+/// Refuses every redirect, so a 3xx response fails the status check instead of being followed.
+final class RefuseRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }
 

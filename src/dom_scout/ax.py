@@ -30,7 +30,9 @@ the container, so their title reaches the context of the controls inside, and
 not of controls after the container. Any role or subrole containing "secure" or
 "password" is treated as a secure field.
 Controls carry their names as labels, not text, so a control's context comes
-from the static text of its row or section rather than from sibling controls.
+from the static text of its row or section, and from the values of rows and
+cells, rather than from sibling controls. Live capture never reads the value or
+children of an element whose role or subrole it cannot read.
 Unlabelled, non-interactive groups, scroll areas and split groups are collapsed.
 backend_node_id is the element's child-index path from the root, e.g. "0.2.5".
 """
@@ -155,8 +157,15 @@ def _text(value) -> str:
     return " ".join(value.split())[:MAX_AX_CHARS] if isinstance(value, str) else ""
 
 
+def _finite(value, limit: float = 1e7) -> bool:
+    """Bounded real number. PyObjC bridges NSNumber to int and float subclasses."""
+    # Compare magnitude first: math.isfinite raises OverflowError on huge ints.
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) <= limit \
+        and math.isfinite(value)
+
+
 def _number(value) -> bool:
-    return type(value) in (int, float) and math.isfinite(value) and abs(value) <= 1e7
+    return type(value) in (int, float) and _finite(value)
 
 
 def _frame(frame):
@@ -324,7 +333,9 @@ def _ax_walk(tree: dict) -> tuple[dict, list[str]]:
         if kind in _TEXT:
             own = (_value_text(n) if kind == "text" else "") or name or _value_text(n)
         elif kind in ("row", "cell"):
-            own = name
+            # A value-only row or cell is still the text that tells its rows apart.
+            value = _value_text(n)
+            own = " ".join(s for s in (name, value if value != name else "") if s)
         collapse = (not n["act"] and not name and not own and i != 0
                     and (kind in ("group", "other") or (kind in ("text", "image") and not n["kids"])))
         child_parent, child_depth = parent, depth
@@ -404,8 +415,9 @@ def capture_macos_ax_tree(*, pid: int | None = None, app_name: str | None = None
     """Capture the focused window of a running macOS app as an AX tree for ax_tree_to_tiles.
 
     Defaults to the frontmost app. Requires PyObjC and Accessibility permission for
-    this process. Never reads the value of secure text fields. The returned text is
-    private, untrusted data.
+    this process. Never reads the value or children of secure text fields, or of
+    elements whose role or subrole cannot be read. The returned text is private,
+    untrusted data.
     """
     if sys.platform != "darwin":
         raise RuntimeError("Native AX capture requires macOS")
@@ -459,6 +471,52 @@ def _attr(ax, element, name):
     return value if error == 0 else None
 
 
+# kAXErrorAttributeUnsupported and kAXErrorNoValue: the element has no such attribute or no value for it.
+_AX_ABSENT = (-25205, -25212)
+
+
+def _checked_attr(ax, element, name) -> tuple[bool, object]:
+    """Return (known, value). known is False when the read failed for any other reason."""
+    try:
+        error, value = ax.AXUIElementCopyAttributeValue(element, name, None)
+    except Exception:
+        return False, None
+    if error == 0:
+        return True, value
+    return error in _AX_ABSENT, None
+
+
+def _checked_role(ax, element) -> tuple[bool, str, str]:
+    """Return (known, role, subrole). Fails closed: any unexpected read error leaves known False."""
+    known_role, role = _checked_attr(ax, element, "AXRole")
+    known_sub, subrole = _checked_attr(ax, element, "AXSubrole")
+    known = known_role and known_sub and (role is None or isinstance(role, str)) \
+        and (subrole is None or isinstance(subrole, str))
+    return known, str(role) if isinstance(role, str) else "", str(subrole) if isinstance(subrole, str) else ""
+
+
+def _same(a, b) -> bool:
+    if a is b:
+        return True
+    try:
+        return bool(a == b)  # Expected to use CFEqual for PyObjC AXUIElementRefs.
+    except Exception:
+        return True
+
+
+def _inside(ax, node, ancestor) -> bool:
+    """Whether node is ancestor or lies below it. An unreadable or overlong chain counts as inside."""
+    for _ in range(MAX_AX_DEPTH):
+        if _same(node, ancestor):
+            return True
+        known, node = _checked_attr(ax, node, "AXParent")
+        if not known:
+            return True
+        if node is None:
+            return False
+    return True
+
+
 def _point(ax, value, kind, default):
     if value is None:
         return None
@@ -466,6 +524,8 @@ def _point(ax, value, kind, default):
     return result if ok else None
 
 
+# Text inputs hold user data, so they are never read as another field's label.
+_TEXT_INPUT_ROLES = {"AXTextField", "AXTextArea", "AXSecureTextField", "AXComboBox", "AXSearchField"}
 _FIELD_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXIncrementor", "AXSlider",
                 "AXPopUpButton", "AXDateField"}
 _SELF_INTERACTIVE = {"AXButton", "AXPopUpButton", "AXMenuButton", "AXDisclosureTriangle", "AXCheckBox",
@@ -480,12 +540,14 @@ def _capture(ax, root, max_depth: int, max_nodes: int) -> dict:
     while stack:
         element, node, depth = stack.pop()
         count += 1
-        role = _attr(ax, element, "AXRole")
-        node["role"] = str(role) if isinstance(role, str) and role else "AXUnknown"
-        subrole = _attr(ax, element, "AXSubrole")
-        if isinstance(subrole, str) and subrole:
-            node["subrole"] = str(subrole)
-        secure = _secure(node["role"], node.get("subrole", ""))
+        known, role, subrole = _checked_role(ax, element)
+        node["role"] = role or "AXUnknown"
+        if subrole:
+            node["subrole"] = subrole
+        secure = _secure(node["role"], subrole)
+        # Fail closed: if the role or subrole could not be read, the element may be a secure field.
+        # Neither its value nor its children are read.
+        blind = secure or not known
         for key, name in (("title", "AXTitle"), ("description", "AXDescription"),
                           ("placeholder", "AXPlaceholderValue"), ("help", "AXHelp"),
                           ("identifier", "AXIdentifier")):
@@ -499,28 +561,26 @@ def _capture(ax, root, max_depth: int, max_nodes: int) -> dict:
                 node[key] = bool(value)
         if secure:
             node["password"] = True
-        else:
-            # Secure fields never reach this read.
+        elif not blind:
+            # Secure and unverified elements never reach this read.
             value = _attr(ax, element, "AXValue")
             if isinstance(value, str):
                 node["value"] = str(value)[:MAX_AX_CHARS]
             elif isinstance(value, bool):
                 node["value"] = bool(value)
-            elif isinstance(value, (int, float)) and math.isfinite(value) and abs(value) <= 1e7:
-                # PyObjC bridges NSNumber to int and float subclasses.
+            elif _finite(value):
                 node["value"] = int(value) if isinstance(value, int) else float(value)
         if node["role"] in _FIELD_ROLES or secure:
-            label = _attr(ax, element, "AXTitleUIElement")
-            if label is not None:
-                text = _attr(ax, label, "AXValue") or _attr(ax, label, "AXTitle")
-                if isinstance(text, str) and text:
-                    node["label"] = str(text)[:MAX_AX_CHARS]
+            label = _label_text(ax, element, guarded=blind)
+            if label:
+                node["label"] = label
         position = _point(ax, _attr(ax, element, "AXPosition"), "kAXValueCGPointType", 1)
         size = _point(ax, _attr(ax, element, "AXSize"), "kAXValueCGSizeType", 2)
         if position is not None and size is not None:
-            frame = [float(position.x), float(position.y), float(size.width), float(size.height)]
-            if all(map(_number, frame)) and frame[2] >= 0 and frame[3] >= 0:
-                node["frame"] = frame
+            frame = [getattr(position, "x", None), getattr(position, "y", None),
+                     getattr(size, "width", None), getattr(size, "height", None)]
+            if all(map(_finite, frame)) and frame[2] >= 0 and frame[3] >= 0:
+                node["frame"] = [float(v) for v in frame]
         if node["role"] not in _SELF_INTERACTIVE:
             try:
                 error, actions = ax.AXUIElementCopyActionNames(element, None)
@@ -528,7 +588,7 @@ def _capture(ax, root, max_depth: int, max_nodes: int) -> dict:
                 error, actions = 1, None
             if error == 0 and actions and "AXPress" in actions:
                 node["actions"] = ["AXPress"]
-        if secure or depth >= max_depth:
+        if blind or depth >= max_depth:
             continue
         children = _attr(ax, element, "AXChildren") or []
         kept = []
@@ -541,3 +601,27 @@ def _capture(ax, root, max_depth: int, max_nodes: int) -> dict:
             for child, slot in zip(reversed(kept), reversed(node["children"])):
                 stack.append((child, slot, depth + 1))
     return out
+
+
+def _label_text(ax, element, *, guarded: bool) -> str:
+    """Read a field's label through AXTitleUIElement without reading any field's value.
+
+    The label must be another element whose role is readable, not secure and not a
+    text input. Only static text gives its AXValue. With guarded set (secure or
+    unverified fields), a label inside the field itself is ignored.
+    """
+    label = _attr(ax, element, "AXTitleUIElement")
+    if label is None or _same(label, element):
+        return ""
+    known, role, subrole = _checked_role(ax, label)
+    if not known or not role or _secure(role, subrole) or role in _TEXT_INPUT_ROLES \
+            or _kind(role, subrole) in _FIELD_TYPES:
+        return ""
+    if guarded and _inside(ax, label, element):
+        return ""
+    names = ("AXValue", "AXTitle", "AXDescription") if role == "AXStaticText" else ("AXTitle", "AXDescription")
+    for name in names:
+        text = _attr(ax, label, name)
+        if isinstance(text, str) and text.strip():
+            return str(text)[:MAX_AX_CHARS]
+    return ""

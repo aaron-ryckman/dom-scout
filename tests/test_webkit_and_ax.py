@@ -17,7 +17,8 @@ from dom_scout.cdp import extract_from_page, extract_tiled_from_page
 from dom_scout.graph import REL_LABEL, ROLE_TO_ID, _extract_tiles, _is_interactive, _role
 from dom_scout.models import DOMScoutV4
 from dom_scout.types import DOMSnapshot
-from dom_scout.webkit import MAX_WALK_BYTES, _tile_graphs, extract_from_walk, walk_script
+from dom_scout.webkit import MAX_WALK_BYTES, MAX_WALK_CHUNKS, MAX_WALK_DEPTH, _tile_graphs, extract_from_walk, \
+    walk_script
 from test_browser_e2e import chromium, page  # noqa: F401  (shared live-browser fixtures)
 from test_interfaces import model_config
 from test_zoom import bundle, models  # noqa: F401  (stubbed engine fixtures)
@@ -101,6 +102,41 @@ class TestWalkPayload:
     def test_rejects_bad_limits(self, kwargs):
         with pytest.raises(ValueError):
             extract_from_walk(_walk_dict(), **kwargs)
+
+    @staticmethod
+    def _chain(n):
+        return {"els": [{"tag": "div", "attrs": {}, "parent": i - 1, "depth": i, "t0": 0, "t1": 0, "bb": None}
+                        for i in range(n)], "chunks": []}
+
+    def test_ancestry_depth_is_bounded(self):
+        extract_from_walk(self._chain(MAX_WALK_DEPTH + 1), tiled=False)
+        for walk in (self._chain(MAX_WALK_DEPTH + 2), self._chain(5000)):
+            with pytest.raises(ValueError):
+                extract_from_walk(walk, tiled=False)
+        # The declared depth must match the parent chain, so it cannot hide a deep one.
+        for n in (3, 2000):
+            walk = self._chain(n)
+            for row in walk["els"][1:]:
+                row["depth"] = 1
+            with pytest.raises(ValueError):
+                extract_from_walk(walk, tiled=False)
+
+    def test_chunk_count_is_bounded(self):
+        walk = _walk_dict()
+        walk["chunks"] += [""] * (MAX_WALK_CHUNKS - len(walk["chunks"]))
+        assert len(extract_from_walk(walk, tiled=False).nodes) > 0
+        walk["chunks"].append("")
+        with pytest.raises(ValueError, match="text chunks"):
+            extract_from_walk(walk, tiled=False)
+
+    @pytest.mark.parametrize("value", [10 ** 400, -(10 ** 400), 10 ** 10, 2 ** 1024],
+                             ids=["1e400", "-1e400", "1e10", "2^1024"])
+    def test_huge_coordinates_raise_value_error(self, value):
+        walk = _walk_dict()
+        walk["els"][2]["bb"] = [0, value, 80, 30]
+        for payload in (walk, json.dumps(walk)):
+            with pytest.raises(ValueError):  # never OverflowError
+                extract_from_walk(payload, tiled=False)
 
     def test_tile_node_cap(self):
         els = [{"tag": "body", "attrs": {}, "parent": -1, "depth": 0, "t0": 0, "t1": 40, "bb": [0, 0, 800, 2000]}]
@@ -195,6 +231,30 @@ class TestWebKitBridgeLive:
                     "Frame shown": True, "Frame hidden": False}
         assert native == expected
         assert fallback == expected
+
+    def test_check_visibility_fallback_follows_slots(self, page):
+        page.set_content("""<style>button{display:block;width:120px;height:30px}</style>
+            <div id="faded"><button>Slotted faded</button></div>
+            <div id="hidden"><button>Slotted hidden</button></div>
+            <div id="nested"><span><button>Nested faded</button></span></div>
+            <div id="shown"><button>Slotted shown</button></div>""")
+        page.evaluate("""() => {
+            const wrappers = {faded: 'opacity:0', hidden: 'visibility:hidden', nested: 'opacity:0', shown: ''};
+            for (const [id, style] of Object.entries(wrappers)) {
+                document.getElementById(id).attachShadow({mode: 'open'}).innerHTML =
+                    '<section style="' + style + '"><div><slot></slot></div></section>';
+            }
+        }""")
+
+        def classify():
+            snap = extract_from_walk(page.evaluate(walk_script(tiled=False)), tiled=False)
+            return {n.text: n.visible for n in snap.nodes if n.is_act}
+
+        expected = {"Slotted faded": False, "Slotted hidden": False, "Nested faded": False, "Slotted shown": True}
+        assert classify() == expected
+        page.evaluate("() => { Element.prototype.checkVisibility = undefined; }")
+        assert page.evaluate("typeof document.body.checkVisibility") == "undefined"
+        assert classify() == expected
 
 
 def _el(role, frame=None, children=(), **fields):
@@ -540,6 +600,34 @@ class TestAXAdapter:
             with pytest.raises(ValueError):
                 ax_tree_to_tiles(mail_tree(rows=1), **kwargs)
 
+    @pytest.mark.parametrize("holder", ["row", "cell"])
+    def test_value_only_rows_and_cells_tell_rows_apart(self, holder):
+        rows = []
+        for i, order in enumerate(["Order 1001", "Order 1002"]):
+            y = 40 + 30 * i
+            cell = _el("AXCell", [0, y, 200, 30], value=order if holder == "cell" else None)
+            rows.append(_el("AXRow", [0, y, 400, 30], [cell, _el("AXCell", [200, y, 200, 30], [
+                _el("AXButton", [210, y + 3, 50, 24], title="Edit"),
+                _el("AXButton", [270, y + 3, 60, 24], title="Delete")])],
+                value=order if holder == "row" else None))
+        rows.append(_el("AXRow", [0, 100, 400, 30], [_el("AXButton", [210, 103, 50, 24], title="Edit")],
+                        value=SECRET, password=True))
+        tree = _el("AXWindow", [0, 0, 400, 300], [_el("AXTable", [0, 40, 400, 200], rows)], title="Orders")
+        for snaps in ([ax_tree_to_snapshot(tree)], ax_tree_to_tiles(tree, tile_size=2)):
+            acts = [n for s in snaps for n in s.nodes if n.is_act]
+            for text in ("Edit", "Delete"):
+                ctx = [n.ctx_text for n in acts if n.text == text and "Order" in n.ctx_text]
+                assert len(ctx) == len(set(ctx)) == 2
+                assert "Order 1001" in ctx[0] and "Order 1002" in ctx[1]
+            assert all(SECRET not in s.to_json() for s in snaps)
+
+    @pytest.mark.parametrize("value", [10 ** 400, -(10 ** 400), 2 ** 1024], ids=["1e400", "-1e400", "2^1024"])
+    def test_huge_numbers_raise_value_error(self, value):
+        for node in ({"role": "AXSlider", "value": value}, {"role": "AXButton", "frame": [0, value, 10, 10]},
+                     {"role": "AXButton", "frame": {"x": 0, "y": 0, "width": value, "height": 1}}):
+            with pytest.raises(ValueError):  # never OverflowError
+                ax_tree_to_snapshot(node)
+
     def test_lazy_package_exports(self):
         assert dom_scout.ax_tree_to_tiles is ax_tree_to_tiles and dom_scout.walk_script is walk_script
         assert {"ax_tree_to_snapshot", "ax_tree_to_tiles", "extract_from_walk", "walk_script"} <= set(
@@ -551,12 +639,26 @@ class _Element:
         self.attrs, self.actions, self.reads = attrs, list(actions), []
 
 
+class _Fail:
+    """An attribute read that fails with an AX error code, or raises when code is None."""
+
+    def __init__(self, code=None):
+        self.code = code
+
+
 def _fake_backend(window, trusted=True):
     app = _Element({"AXFocusedWindow": window})
 
     def copy(element, name, _):
         element.reads.append(name)
-        return (0, element.attrs[name]) if name in element.attrs else (-25205, None)
+        if name not in element.attrs:
+            return -25205, None
+        value = element.attrs[name]
+        if isinstance(value, _Fail):
+            if value.code is None:
+                raise RuntimeError("PyObjC bridge error")
+            return value.code, None
+        return 0, value
 
     ax = SimpleNamespace(
         AXIsProcessTrusted=lambda: trusted, AXUIElementCreateApplication=lambda pid: app,
@@ -635,6 +737,70 @@ class TestMacOSCapture:
             capture_macos_ax_tree(pid=1)
         with pytest.raises(ValueError):
             capture_macos_ax_tree(pid=4242, app_name="Mail")
+
+    def _capture(self, monkeypatch, *fields):
+        window = _Element({"AXRole": "AXWindow", "AXTitle": "Sign in", **_frame(0, 0, 600, 400),
+                           "AXChildren": list(fields)})
+        self._install(monkeypatch, window)
+        tree = capture_macos_ax_tree()
+        snap = ax_tree_to_snapshot(tree)
+        assert SECRET not in json.dumps(tree) and SECRET not in snap.to_json()
+        return tree, {n.text: n for n in snap.nodes if n.is_act}
+
+    def test_title_ui_element_never_leaks_a_secret(self, monkeypatch):
+        secret_child = _Element({"AXRole": "AXStaticText", "AXValue": SECRET})
+        # A secure field labelled by itself, and one labelled by its own static-text child.
+        self_ref = _Element({"AXRole": "AXTextField", "AXSubrole": "AXSecureTextField", "AXValue": SECRET,
+                             "AXDescription": "PIN", **_frame(10, 10, 200, 24)})
+        self_ref.attrs["AXTitleUIElement"] = self_ref
+        by_child = _Element({"AXRole": "AXSecureTextField", "AXValue": SECRET, "AXDescription": "Passcode",
+                             "AXTitleUIElement": secret_child, "AXChildren": [secret_child],
+                             **_frame(10, 40, 200, 24)})
+        secret_child.attrs["AXParent"] = by_child
+        # Ordinary fields labelled by a secure field, a text input and an unverifiable element.
+        secure_label = _Element({"AXRole": "AXTextField", "AXSubrole": "AXSecureTextField", "AXValue": SECRET,
+                                 "AXTitle": SECRET})
+        input_label = _Element({"AXRole": "AXTextField", "AXValue": SECRET})
+        blind_label = _Element({"AXRole": "AXStaticText", "AXSubrole": _Fail(-25200), "AXValue": SECRET})
+        fields = [_Element({"AXRole": role, "AXDescription": name, "AXTitleUIElement": label,
+                            **_frame(10, 70 + 30 * i, 200, 24)})
+                  for i, (role, name, label) in enumerate([("AXTextField", "User", secure_label),
+                                                           ("AXComboBox", "Server", input_label),
+                                                           ("AXSearchField", "Find", blind_label)])]
+        # A real static-text label outside the field is still read.
+        label = _Element({"AXRole": "AXStaticText", "AXValue": "Password:"})
+        labelled = _Element({"AXRole": "AXSecureTextField", "AXValue": SECRET, "AXTitleUIElement": label,
+                             **_frame(10, 200, 200, 24)})
+        _, acts = self._capture(monkeypatch, self_ref, by_child, *fields, labelled)
+        assert set(acts) == {"PIN", "Passcode", "User", "Server", "Find", "Password:"}
+        for element in (self_ref, by_child, secret_child, secure_label, input_label, blind_label, labelled):
+            assert "AXValue" not in element.reads
+        assert "AXTitle" not in secure_label.reads and "AXChildren" not in by_child.reads
+        assert "AXValue" in label.reads
+
+    @pytest.mark.parametrize("failing", ["AXSubrole", "AXRole"])
+    @pytest.mark.parametrize("code", [-25200, -25202, -25204, None], ids=["failure", "invalid", "timeout", "raises"])
+    def test_unreadable_role_fails_closed(self, monkeypatch, failing, code):
+        # The only attribute naming the field as secure is the one that cannot be read.
+        child = _Element({"AXRole": "AXStaticText", "AXValue": SECRET})
+        field = _Element({"AXRole": "AXTextField", "AXValue": SECRET, "AXDescription": "Password",
+                          "AXChildren": [child], **_frame(10, 10, 200, 24)})
+        field.attrs[failing] = _Fail(code)
+        ok = _Element({"AXRole": "AXTextField", "AXValue": "Ada", "AXDescription": "Name",
+                       **_frame(10, 40, 200, 24)})
+        tree, acts = self._capture(monkeypatch, field, ok)
+        assert "AXValue" not in field.reads and "AXChildren" not in field.reads and not child.reads
+        assert "children" not in tree["children"][0]
+        # Unsupported and empty attributes are ordinary: the next field is still read.
+        assert "Name Ada" in acts
+
+    def test_huge_live_numbers_are_dropped(self, monkeypatch):
+        slider = _Element({"AXRole": "AXSlider", "AXTitle": "Zoom", "AXValue": 10 ** 400,
+                           "AXPosition": SimpleNamespace(x=10, y=10),
+                           "AXSize": SimpleNamespace(width=10 ** 400, height=20)})
+        tree, acts = self._capture(monkeypatch, slider)
+        assert "value" not in tree["children"][0] and "frame" not in tree["children"][0]
+        assert "Zoom" in acts
 
 
 def test_real_model_zero_shot_on_native_tree():
