@@ -22,8 +22,14 @@ SOFTWARE.
 
 Third-party notices
 
-Qwen/Qwen3-1.7B by the Qwen team is a separately downloaded frozen backbone.
+Qwen/Qwen3-4B and Qwen/Qwen3-1.7B by the Qwen team are separately downloaded frozen backbones.
+https://huggingface.co/Qwen/Qwen3-4B
 https://huggingface.co/Qwen/Qwen3-1.7B
+Apache License 2.0, https://www.apache.org/licenses/LICENSE-2.0
+
+cross-encoder/ms-marco-MiniLM-L-6-v2 is the upstream base for the optional fine-tuned
+cross-encoder weights (cross.pt) included in v2 release bundles.
+https://huggingface.co/cross-encoder/ms-marco-MiniLM-L-6-v2
 Apache License 2.0, https://www.apache.org/licenses/LICENSE-2.0
 
 osunlp/Mind2Web by the OSU NLP Group supplied browser examples transformed
@@ -31,4 +37,12 @@ into graphs and compact candidate text for training and evaluation.
 https://huggingface.co/datasets/osunlp/Mind2Web
 Creative Commons Attribution 4.0, https://creativecommons.org/licenses/by/4.0/
 
-The package contains neither the backbone weights nor dataset records.
+McGill-NLP/WebLINX supplied additional browser trajectory training examples used
+for the v2 research-preview checkpoints.
+https://huggingface.co/datasets/McGill-NLP/WebLINX
+Creative Commons Attribution-NonCommercial-ShareAlike 4.0,
+https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+This repository contains source code and documentation only (no model weights or dataset records).
+Release archives contain research-preview weights only; consult upstream dataset and model
+licenses before commercial deployment.
