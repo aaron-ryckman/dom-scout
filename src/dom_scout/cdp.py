@@ -1,5 +1,10 @@
 """Synchronous Playwright capture and explicit actions on the latest snapshot.
 
+Capture runs on any Playwright Page: Chromium, WebKit or Firefox. Without
+Element.checkVisibility (WebKit before Safari 17.4), visibility falls back to
+computed display, visibility and opacity. For WKWebView or Safari WebDriver,
+see dom_scout.webkit. CDP discovery and connect_and_extract need Chromium.
+
 Capture walks the main document, open shadow roots and visible same-origin
 iframes up to four levels deep. Closed shadow roots and cross-origin frames
 are skipped. Backend IDs are walk positions valid for one capture. A prediction
@@ -38,6 +43,30 @@ _WALK_JS = r"""
   let nextScope = 0;
   // Bound additional subtrees without truncating the main light DOM.
   let extraLeft = 100000;
+  // WebKit before Safari 17.4 lacks checkVisibility. Approximate it with
+  // computed styles, including transparent ancestors in the same document.
+  // Ancestors follow the flat tree: a slotted element's parent is its slot.
+  // Without a style API, keep treating the element as visible.
+  const faded = new Map();
+  function styleOf(el) {
+    const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    return typeof view.getComputedStyle === 'function' ? view.getComputedStyle(el) : null;
+  }
+  function transparent(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (faded.has(el)) return faded.get(el);
+    const style = styleOf(el);
+    const root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+    const parent = el.assignedSlot || el.parentElement || (root && root.host) || null;
+    const result = (style !== null && parseFloat(style.opacity) <= 0) || transparent(parent);
+    faded.set(el, result);
+    return result;
+  }
+  function styleVisible(el) {
+    const style = styleOf(el);
+    return style === null || (style.display !== 'none' && style.visibility !== 'hidden' &&
+      style.visibility !== 'collapse' && !transparent(el));
+  }
   function walkChildren(root, parent, depth, skip, frame, scope) {
     for (const c of root.childNodes) {
       if (scope && !extraLeft) break;
@@ -78,7 +107,9 @@ _WALK_JS = r"""
           (frame.depth === 0 || (
             Math.max(x, frame.left) < Math.min(x + r.width, frame.right) &&
             Math.max(y, frame.top) < Math.min(y + r.height, frame.bottom))) &&
-          (!el.checkVisibility || el.checkVisibility({opacityProperty: true, visibilityProperty: true}))) {
+          (typeof el.checkVisibility === 'function'
+            ? el.checkVisibility({opacityProperty: true, visibilityProperty: true})
+            : styleVisible(el))) {
         bb = [x + sx, y + sy, r.width, r.height];
       }
     }
@@ -126,7 +157,7 @@ _WALK_JS = r"""
 def extract_from_page(page, max_act: int = DEFAULT_MAX_ACT, max_nodes: int = MAX_NODES) -> DOMSnapshot:
     """Snapshot a synchronous Playwright page with document-space [x, y, w, h] boxes.
 
-    The returned text can include form contents. Treat snapshots as private,
+    Works with Chromium, WebKit and Firefox pages. The returned text can include form contents. Treat snapshots as private,
     untrusted data. Each capture replaces the handles used by execute_action.
     """
     return _capture(page, lambda tree: [_extract_graph(tree, max_act, max_nodes)], tiled=False)[0]
@@ -135,7 +166,7 @@ def extract_from_page(page, max_act: int = DEFAULT_MAX_ACT, max_nodes: int = MAX
 def extract_tiled_from_page(page, tile_size: int = DEFAULT_MAX_ACT, max_tiles: int = 6) -> list[DOMSnapshot]:
     """Build disjoint action tiles from a single walk of a synchronous Playwright page.
 
-    For execute_action use the shortlist's global act_idx, counting across tiles
+    Works with Chromium, WebKit and Firefox pages. For execute_action use the shortlist's global act_idx, counting across tiles
     in capture order. Each tile's own action indices start at zero.
     """
     return _capture(page, lambda tree: _extract_tiles(tree, tile_size, max_tiles), tiled=True)

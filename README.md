@@ -176,6 +176,28 @@ Live Playwright and CDP capture walk the main document, open Shadow DOM and visi
 
 With your own Playwright page, `execute_action(page, action_type, act_idx, value="")` uses the latest capture's handles for `CLICK`, `TYPE` and `SELECT`. Use the candidate's page-wide `act_idx` across tiles. Review targets before acting and re-extract after page mutations.
 
+### WebKit / WKWebView & Native macOS AX Pilot
+
+**WebKit and `WKWebView`** use the same weights and produce the same snapshots. Playwright capture works on WebKit and Firefox pages too, e.g. `extract_tiled_from_page(webkit_page)`. In other hosts, evaluate `walk_script()` and pass the resulting JSON string to `extract_from_walk()`. Hosts include `WKWebView.evaluateJavaScript`, Safari WebDriver and `page.evaluate`. The walk covers open Shadow DOM and same-origin iframes like the Playwright capture. On WebKit older than Safari 17.4, which lacks `checkVisibility`, visibility falls back to computed `display`, `visibility` and `opacity`.
+
+```python
+from dom_scout import extract_from_walk, walk_script
+
+tiles = extract_from_walk(webkit_page.evaluate(walk_script()))   # list of <=256-action tiles
+result = agent.shortlist(tiles, "Open order history")
+```
+
+[`examples/wkwebview_bridge.swift`](examples/wkwebview_bridge.swift) sends the walk from an app to a loopback bridge that you run. The HTTP sidecar accepts snapshots, not walks. Payloads are capped at 32 MiB, 250,000 text chunks and 1024 levels of nesting, and validated before parsing into a graph. The example only posts to `127.0.0.1`, `localhost` or `::1`, refuses redirects and caps the response size. Bridge captures have no element handles, so `execute_action` does not apply to them.
+
+**Native macOS accessibility trees are an experimental, zero-shot pilot.** `ax_tree_to_tiles(tree)` converts an `AXUIElement` tree into snapshots, as JSON in the schema documented in `dom_scout.ax`. It also accepts Windows UIA and AT-SPI role names. `capture_macos_ax_tree(app_name=...)` captures a running app's focused window. It needs `pip install "dom-scout[macos]"` and Accessibility permission. Secure text fields, and elements whose role cannot be read, are never read. Unlabelled wrapper groups collapse. Window, sheet, group and row text, including row and cell values, becomes control context.
+
+```sh
+python examples/macos_ax_pilot.py --app "System Settings"                               # dry run: tile stats
+python examples/macos_ax_pilot.py --app "Mail" --weights-dir ./weights --goal "Archive the selected message"
+```
+
+The weights were trained on web pages only. Expect lower accuracy on native apps than on the web until the model is fine-tuned on native AX traces. Use `suggest_full_dom` to route uncertain screens to a screenshot fallback.
+
 ---
 
 ## HTTP Sidecar
