@@ -129,6 +129,8 @@ Each v2 release archive bundles three components so you can choose pure single-b
 
 ## Python SDK
 
+Try the [examples cookbook](examples/README.md) for six offline demos, live integrations and native app adapters.
+
 ```python
 from dom_scout import DOMScout, DOMSnapshot
 from dom_scout.graph import extract_tiled_dom_graphs
