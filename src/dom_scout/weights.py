@@ -315,16 +315,20 @@ def package_release(out_dir, variant: str | None = None) -> Path:
     return root / filename
 
 
-def download_weights(source: str, out_dir, sha256: str | None = None, variant: str | None = None) -> Path:
+def download_weights(source: str, out_dir, sha256: str | None = None, variant: str | None = None,
+                     release: str | None = None) -> Path:
     """Use authenticated gh for owner/repo, or a pinned HTTPS or file URL."""
     archive_name = archive_filename(VERSIONS[FORMAT_V2], variant)
+    tag = release or f"v{__version__}"
+    if not re.fullmatch(r"v[0-9A-Za-z._-]+", tag):
+        raise ValueError(f"Invalid release tag: {tag}")
     root = Path(out_dir)
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         stage = Path(tmp)
         bundle = stage / archive_name
         if re.fullmatch(r"[\w.-]+/[\w.-]+", source):
-            subprocess.run(["gh", "release", "download", f"v{__version__}", "--repo", source,
+            subprocess.run(["gh", "release", "download", tag, "--repo", source,
                             "--pattern", archive_name, "--pattern", "SHA256SUMS.txt", "--dir", tmp], check=True)
             if not sha256:
                 checksums = _parse_checksums((stage / "SHA256SUMS.txt").read_text(encoding="ascii"))

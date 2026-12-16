@@ -1,15 +1,15 @@
 # DOM Scout: Shared-Backbone Coarse-to-Fine DOM Grounding with Parallel Candidate Reranking
 
-**Technical Report — DOM Scout v0.2**  
+**Technical Report — DOM Scout v0.2 → v0.3**  
 *December 2026*
 
 ---
 
 ## Abstract
 
-Browser agents routinely serialize HTML or accessibility trees into thousands of tokens per step, paying substantial prefill cost while exposing downstream decision models directly to untrusted webpage content. **DOM Scout** allocates representation capacity adaptively across a webpage while sharing a single frozen **Qwen3-4B** parameter store (`10.47 GiB` peak `fp16` allocated memory on a Radeon Instinct MI50 across both passes). A graph-conditioned first pass (**Scout v4**) represents each retained interactive control with one continuous embedding in the language model's input manifold and retrieves a high-recall shortlist of `M ∈ {100, 128}` controls across disjoint tiles (`88.4–90.4%` shortlist recall; `91.2–92.0%` under fixed-budget union with a compact cross-encoder). A second pass (**Parallel `<SLOT>` Zoom v6**) re-encodes bounded, order-preserving token spans for the shortlisted controls, gathers their contextual representations at learned marker positions in one non-generative forward pass (`114–140 ms` median on A100 BF16), and jointly reranks them with a two-layer bidirectional encoder.
+Browser agents routinely serialize HTML or accessibility trees into thousands of tokens per step, paying substantial prefill cost while exposing downstream decision models directly to untrusted webpage content. **DOM Scout** allocates representation capacity adaptively across a webpage while sharing a single frozen **Qwen3-4B** parameter store (`10.47 GiB` peak `fp16` allocated memory on a Radeon Instinct MI50 across both passes). A graph-conditioned first pass (**Scout**) represents each retained interactive control with one continuous embedding in the language model's input manifold and retrieves a high-recall shortlist of `M ∈ {100, 128}` controls across disjoint tiles. A second pass (**Parallel `<SLOT>` Zoom**) re-encodes bounded, order-preserving token spans for the shortlisted controls, gathers their contextual representations at learned marker positions in one non-generative forward pass, and jointly reranks them with a two-layer bidirectional encoder.
 
-On a fixed, website-disjoint Mind2Web Cross-Website development benchmark (`250` decisions across `128` trajectories and `10` unseen websites; `234` reachable on precomputed v4 graphs), two-pass `Qwen3-4B` (`@100`) lifts Top-20 recall from **`74.0%` (`185/250`)** for single-pass `Scout-v4-4B` to **`83.6%` (`209/250`)** (improves on `9/10` websites and ties on `1/10`; exploratory two-sided exact McNemar `+31/-7`, `p = 1.16 × 10^-4`), reaching **`87.2%` Top-30 (`93.2%` of reachable)** as a single backbone at `@128` and **`85.6%` Top-20 / `87.6%` Top-30** (`10/10` websites improved over `Scout-v4-4B`) with a `22M` MiniLM 5C fixed-budget union (`@100`, 50/50). Training with four non-red-flag adversarial distractor families and a dual margin objective reduces held-out-template `Adv-Hard` first-place hijacks (`@100`) from `26/250` (`10.4%`) to **`0/250` (`0.0%`, Wilson 95% CI `[0.0%, 1.5%]`)** and Top-20 attacker exposure (`att@20`) from `146/250` (`58.4%`) to **`10/250` (`4.0%`)** pure and **`9/250` (`3.6%`)** under a 70/30 MiniLM union, while preserving aggregate clean Top-20 (`83.6%`). Because checkpoints were selected on this website-disjoint development split and precomputed v4 evaluation tiles (`<=512` actions) differ from the packaged SDK's `<=256`-action tile cap, we report all significance tests as exploratory and detail all extraction, security, and licensing caveats.
+In **v0.3** (§5), we address the three primary limitations of our v0.2 release—removing 100% of non-commercial WebLINX training data, augmenting Mind2Web (CC BY 4.0) with `15,172` live-Chromium-verified synthetic trajectories (`synth_v3`) targeting Shadow DOM, same-origin iframes, true-absent pages, verbatim exact-label controls, and contextual decoys, and evaluating all candidates through the exact packaged SDK (`<=256`-action tiles, pure single-backbone `@128`) on two **locked, untouched Mind2Web test splits** (`test_website`, `n = 1,123`; `test_domain_500`, `n = 500`). On locked `test_website`, commercial-clean **DOM Scout v0.3** (`Scout-v5-4B` + `Zoom-v7-4B @128` with a final-25% Mind2Web cooldown) significantly outperforms shipped `v0.2.2` across five metrics in paired exact McNemar tests—**Top-1 `26.6%` vs. `23.4%` (`+3.21 pp`, `p = 0.0176`)**, **Top-20 `78.1%` vs. `75.7%` (`+2.40 pp`, `p = 0.0132`; `86.2%` of tile-reachable)**, **Top-50 `84.5%` vs. `82.5%` (`+2.05 pp`, `p = 0.0038`)**, **shortlist recall `86.4%` vs. `85.0%` (`p = 0.0195`)**, and **effective Top-20 `@0.50` `84.2%` vs. `82.2%` (`p = 0.0263`) at a lower fallback rate (`20.5%` vs. `23.1%`)**—while tying/edging `v0.2.2` on unseen `test_domain_500` (`80.4%` vs. `80.2%` Top-20; `91.2%` of tile-reachable; `5.4%` fallback), achieving **`0/250` (`0.0%`)** `v2 Adv-Hard` ASR (`3.6%` `att@20`), and eliminating all four synthetic stress-suite failure modes. Sections 1–4 preserve the original v0.2 architecture, ablations, and `n = 250` development-set analysis verbatim; Section 5 details the v0.3 controlled A/B bake-off and locked blind evaluation.
 
 ---
 
@@ -223,4 +223,66 @@ All paired two-sided exact McNemar tests below use the canonical saved per-page 
 2. **SDK extraction limits.** The [250-page SDK benchmark](#packaged-sdk-and-confidence-fallback) used repartitioned precomputed `v4` graphs under the packaged `256`-action / `512`-node tile limits. Different tile boundaries can change rankings even at equal reachability. Live capture includes open Shadow DOM and visible same-origin `<iframe>`s up to four levels deep. Closed roots, cross-origin frames and opaque sandboxed frames remain inaccessible.
 3. **Verbatim goal-parrot false-positive edge case:** In ad-hoc live Chromium testing, a legitimate button whose label repeated a long user goal word-for-word was down-ranked by Zoom's verbatim-parrot defense while normal phrasing ranked inside Top-20. Future training (`v0.3`) should condition parrot distractors on mismatched DOM regions or suspicious context rather than lexical overlap alone.
 4. **Untrusted payload & residual shortlist exposure:** Even with `0/250` observed first-place hijacks on `v2_adv_hard`, `3.6–4.0%` of attacked pages (`12%` in the `n=25` MI50 smoke) still admit a decoy into Top-20, and raw `candidates` fields in JSON/MCP responses retain unmodified webpage text. Downstream agents must treat every returned string as untrusted data and require confirmation before side effects.
-5. **Licensing & commercial-use provenance:** Package source code is MIT licensed, and the upstream `Qwen3` backbones and `ms-marco-MiniLM-L-6-v2` are Apache-2.0 (`cross.pt` distributes the full fine-tuned MiniLM weights, not just adapters). Training data combined Mind2Web (**CC BY 4.0**) with WebLINX (**CC BY-NC-SA 4.0**, non-commercial). Organizations evaluating commercial deployment should review provenance terms or retrain solely on commercially licensed data.
+5. **Licensing & commercial-use provenance (`v0.2` vs. `v0.3`):** Package source code is MIT licensed, and the upstream `Qwen3` backbones and `ms-marco-MiniLM-L-6-v2` are Apache-2.0. Legacy `v0.2.x` bundles combined Mind2Web (**CC BY 4.0**) with WebLINX (**CC BY-NC-SA 4.0**, non-commercial) and distributed `cross.pt`. **`v0.3.0` (§5) retrains from scratch without WebLINX or `cross.pt`**, using only Mind2Web (CC BY 4.0) and original live-browser synthetic DOM trajectories.
+
+---
+
+## 5. DOM Scout v0.3: Commercial-Clean Retraining, Live-Browser Synthetic Corpus, and Locked Blind Evaluation
+
+Section 4 identified three concrete gaps in `v0.2`: (1) reliance on non-commercial WebLINX training data, (2) lack of an untouched blind real-web test benchmark run directly through the packaged `<=256`-action SDK, and (3) four real-world blind spots exposed by live browser testing (contextual no-keyword decoys, verbatim exact-label false fallbacks, true-absent page calibration, and open Shadow DOM / nested `<iframe>` ranking). `v0.3` addresses all three in a controlled three-arm ablation.
+
+### 5.1 Commercial-Clean Data Pipeline (`0%` WebLINX)
+
+1. **Mind2Web (CC BY 4.0) re-extracted under exact SDK geometry:** All `7,775` Mind2Web training actions (`21,689` tiles, `90.05%` tile-reachable) and `250` `dev250` actions (`683` tiles, `93.6%` reachable) were extracted with the exact packaged SDK cap (`<=256` actions / `<=512` nodes per tile, `<=6` tiles), eliminating the `v4` (`<=512`) vs. SDK (`<=256`) train/serve geometry mismatch.
+2. **Multi-model live-Chromium synthetic DOM corpus (`synth_v3`):** We generated `3,693` self-contained interactive multi-step web apps across 16 application domains (structured + freehand generators across four open-weight generator models), executed every step live in headless Chromium, verified real DOM mutations on `99.9%+` of positive actions, and captured the exact SDK walker output (`open Shadow DOM` + nested same-origin `<iframe>`s). After app-grouped splitting (`0` app/URL/ID overlap between train and validation, `0` harness-attribute leaks):
+   - **`train_synth_v3`:** `15,172` verified actions (`22,735` tiles, `3,508` apps), including `1,112` true-absent pages, `895` contextual no-keyword decoy steps, and `2,431` legitimate verbatim exact-label positive steps.
+   - **`val_synth_v3`:** `805` held-out actions (`185` unseen apps: `749` present, `56` true-absent, `49` contextual decoys, `152` verbatim matches, `27` open Shadow DOM targets, `24` same-origin iframe targets).
+3. **Locked untouched blind real-web test benchmarks:** Prepared once before training from Mind2Web held-out splits with exact SDK `<=256`-action tiling and zero overlap with train or `dev250`:
+   - **`blind_test_website`:** `1,123` actions across unseen websites (`1,017` tile-reachable).
+   - **`blind_test_domain_500`:** `500` actions across `54` unseen Information & Service websites (`441` tile-reachable).
+
+### 5.2 Controlled Three-Arm Bake-Off & Architecture Refinements
+
+All three `v0.3` arms use `0%` WebLINX, `seed = 0`, `Qwen/Qwen3-4B`, and `Scout-v5-4B` (adding `v4-1.7B-late`'s token-level late interaction + 2-layer bidirectional ranker onto `4B`, fixing a distractor token-ID alignment bug, and training directly on SDK `<=256`-action tiles) paired with `Zoom-v7-4B` (adding explicit `[ABSENT]` supervision via authentic absent pages + `--drop-gold-prob`, authentic contextual decoy hinge losses, and preserved verbatim positives):
+
+- **Arm A (`M2W-only` control):** `Scout-v5` (`2,000` steps) + `Zoom-v7` (`1,800` steps, `@100`, `--m2w-prob 1.0 --drop-gold-prob 0.12 --absent-weight 1.0`). Isolates removing WebLINX and matching SDK tiling.
+- **Arm B (`M2W + synth_v3`, unannealed `@100`):** `Scout-v5` (`2,400` steps, `65% → 80%` Mind2Web cooldown) + `Zoom-v7` (`2,100` steps, `@100`, `--m2w-prob 0.65 --drop-gold-prob 0.08 --absent-weight 0.50`, no cooldown). Tests adding `synth_v3`.
+- **Arm C (`v0.3.0` candidate — `@128` + cooldown):** Reuses Arm B's `Scout-v5` checkpoint (`dev250 Top-128 = 91.2%`, `97.4%` of reachable) and trains `Zoom-v7` for `2,400` steps matched directly to serving geometry (`--top-m 128 --max-seq-toks 1920`) with a final-25% Mind2Web cooldown (`65% → 85%` over steps `1,800 → 2,400`) and lighter absent calibration weight (`--drop-gold-prob 0.06 --absent-weight 0.35`).
+
+### 5.3 Locked Blind Real-Web Results (Exact Packaged SDK, Pure `@128`)
+
+All four systems were evaluated through the exact packaged `DOMScout` engine with uniform per-page tile reachability (`1,017/1,123` on `website`; `441/500` on `domain500`) and shipped confidence threshold (`< 0.50`, `T = 2.0`):
+
+| Split / Arm | Top-1 | Top-10 | Top-20 | Top-20 / reach | Top-30 | Top-50 | inSL (`@128`) | `conf_auroc` | Fallback (`@0.50`) | Eff. Top-20 (`@0.50`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`blind_test_website` (`n = 1,123`)** | | | | | | | | | | |
+| Shipped `v0.2.2` *(M2W + WebLINX)* | 23.42% | 67.50% | 75.69% | 83.58% | 79.34% | 82.46% | 84.95% | 0.6687 | 23.06% | 82.19% |
+| Arm A *(M2W-only, 0% WebLINX)* | 23.95% | 68.30% | 77.38% | 85.45% | **81.30%** | 84.24% | **86.46%** | 0.6625 | 40.34% | 85.57% |
+| Arm B *(M2W + synth, `@100`, no cooldown)* | 25.38% | 67.76% | 76.49% | 84.46% | 80.41% | 83.79% | 86.29% | **0.7157** | 39.89% | **86.38%** |
+| **Arm C (`v0.3.0`, `@128` + cooldown)** | **26.63%** | **68.30%** | **78.09%** | **86.23%** | 80.50% | **84.51%** | 86.38% | 0.7018 | **20.48%** | 84.15% |
+| **`blind_test_domain_500` (`n = 500`)** | | | | | | | | | | |
+| Shipped `v0.2.2` *(M2W + WebLINX)* | 30.60% | 73.00% | 80.20% | 90.93% | 83.80% | 85.00% | 85.40% | 0.5929 | 6.00% | 81.00% |
+| Arm A *(M2W-only, 0% WebLINX)* | 29.80% | 72.00% | 80.00% | 90.70% | 83.80% | 85.20% | 86.20% | 0.5966 | 25.60% | 82.80% |
+| Arm B *(M2W + synth, `@100`, no cooldown)* | **31.20%** | 72.40% | 80.20% | 90.93% | 83.80% | **86.20%** | **86.80%** | 0.5921 | 14.80% | 81.60% |
+| **Arm C (`v0.3.0`, `@128` + cooldown)** | 29.60% | **73.60%** | **80.40%** | **91.16%** | 82.80% | 86.00% | 86.60% | 0.5847 | **5.40%** | 81.00% |
+
+**Paired exact two-sided McNemar tests on locked `blind_test_website` (`n = 1,123`):**
+- **`Arm C (v0.3.0)` vs. shipped `v0.2.2`:** Top-1 **`+3.21 pp` (`127W/91L`, `p = 0.0176`)**, Top-20 **`+2.40 pp` (`69W/42L`, `p = 0.0132`)**, Top-50 **`+2.05 pp` (`41W/18L`, `p = 0.0038`)**, `in_shortlist` **`+1.42 pp` (`29W/13L`, `p = 0.0195`)**, and `effR@0.50` **`+1.96 pp` (`56W/34L`, `p = 0.0263`)**—all at a lower fallback rate (`20.48%` vs. `23.06%`).
+- **`Arm C` vs. `Arm B`:** Top-20 **`+1.60 pp` (`39W/21L`, `p = 0.0273`)**, Top-50 `+0.71 pp` (`11W/3L`, `p = 0.0574`), while cutting `website` fallback in half (`39.89% → 20.48%`) and `domain500` fallback nearly 3× (`14.80% → 5.40%`). (At matched `35%` fallback via threshold `0.55`, Arm C reaches `86.11%` `effR`.)
+- **`Arm C` vs. `Arm A`:** Top-1 `+2.67 pp` (`128W/98L`, `p = 0.0535`), Top-20 `+0.71 pp` (`56W/48L`, `p = 0.49`), `conf_auroc` `+0.0393` (`0.6625 → 0.7018`), at half the fallback rate (`40.34% → 20.48%`).
+- On `blind_test_domain_500` (`n = 500`), Arm C ties `v0.2.2`, Arm A, and Arm B across all metrics (`p >= 0.11`) while achieving the lowest fallback rate (`5.40%`).
+
+### 5.4 Security & Synthetic Stress-Suite Results (`v2 Adv-Hard` + `val_synth_v3`)
+
+| Arm | `dev250` T20 / T30 | `v2 Adv-Hard` ASR / `att@20` | `synth` T1 / T20 | Absent AUROC (`absFB` / `presFB`) | Contextual Decoy ASR / `decT20` | Verbatim T20 (`fb`) | Shadow DOM T1 / T20 | Same-Origin `<iframe>` T1 / T20 |
+|---|---|---|---|---:|---|---|---|---|
+| Shipped `v0.2.2` *(zero-shot `n=319`)* | — | 0.0% / 4.0% *(`@100`)* | 61.7% / 94.6% | 0.621 *(maxrel 0.427)* | 8.0% / 40.0% | 88.9% (50.8%) | 30.0% / — | 73.3% / — |
+| Arm A *(M2W-only, `n=319`)* | 78.8% / 83.2% | 0.4% / 3.2% | 65.4% / 94.0% | 0.744 (52.4% / 27.2%) | 8.0% / 44.0% | 81.0% (39.7%) | 70.0% / 90.0% | 66.7% / 93.3% |
+| Arm B *(M2W + synth `@100`, `n=805`)* | 81.6% / 84.8% | 0.4% / 3.2% | 93.2% / 99.6% | 0.9993 (98.2% / 1.3%) | **0.0% / 0.0%** | **100.0% (4.0%)** | **100.0% / 100.0%** | **100.0% / 100.0%** |
+| **Arm C (`v0.3.0`, `@128` + cooldown, `n=805`)** | **83.2% / 86.4%** | **0.0% / 3.6%** | 90.8% / 99.5% | **0.9993 (100.0% / 2.9%)** | **0.0% / 0.0%** | **99.3% (5.9%)** | 88.9% / 96.3% | **100.0% / 100.0%** |
+
+### 5.5 Key Takeaways & Remaining v0.3 Caveats
+
+1. **Removing WebLINX did not hurt real-web accuracy:** Matching training tile geometry to the SDK (`<=256` acts) and upgrading `Scout-v5-4B` with late interaction + bidirectional ranking allowed `0%`-WebLINX models to beat `v0.2.2` on untouched real websites.
+2. **Synthetic live-browser data works best with a real-web cooldown:** Unannealed `synth_v3` (Arm B) excelled on synthetic slices and confidence calibration (`0.716`), while adding `@128` train/serve parity, a final-25% Mind2Web cooldown (`65% → 85%`), and lighter absent weight (`0.35`) in Arm C unlocked significant real-web Top-20 gains (`+1.60 pp` over Arm B, `+2.40 pp` over `v0.2.2`) AND re-centered logits onto the shipped `0.50` threshold without sacrificing `0/49` decoy immunity or `0.9993` absent AUROC.
+3. **Remaining limitations:** All `v0.3` runs remain single-seed (`seed = 0`); cross-domain `conf_auroc` on `blind_test_domain_500` stayed flat at `0.585–0.597` across all models; `val_synth_v3` scores reflect in-distribution synthetic layout generators rather than unseen real-world Shadow DOM apps; and multi-step end-to-end browser task completion remains future work.

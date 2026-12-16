@@ -1,50 +1,46 @@
-# DOM Scout v0.2.2 (Bundle Format v0.2.0)
+# DOM Scout v0.3.0 (Bundle Format v0.2.0)
 
-DOM Scout ranks controls for supervised browser research. A human should review every proposed action. The model often ranks the wrong control first, even when the intended target is in the shortlist.
+DOM Scout ranks controls for supervised browser agents and automation. A human should review every proposed side-effecting action. The model still ranks the wrong control first on many real webpages even when the intended target is inside the Top-20 shortlist.
 
-> **Research preview weights notice:** Training data includes Mind2Web (CC BY 4.0) and WebLINX (**CC BY-NC-SA 4.0**, non-commercial). Release bundles also include the fine-tuned `ms-marco-MiniLM-L-6-v2` weights (Apache-2.0). Treat these checkpoints as research/evaluation artifacts; retrain without CC BY-NC-SA data before commercial distribution.
+> **Training provenance (`v0.3.0`):** `v0.3.0` adapters are trained solely on [Mind2Web](https://huggingface.co/datasets/osunlp/Mind2Web) (**CC BY 4.0**, `7,775` actions) and original live-Chromium synthetic DOM trajectories (`15,172` verified actions across 16 web-app domains) over the frozen [Qwen/Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) backbone (**Apache-2.0**). **`v0.3.0` contains 0% WebLINX (CC BY-NC-SA 4.0) data and ships no MiniLM cross-encoder weights.** Legacy `v0.2.x` research-preview bundles (which included WebLINX and `cross.pt`) remain archived under tag `v0.2.2`.
 
 ## Two-pass retrieval
 
-1. **Scout V4** pools label and context embeddings from a frozen [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) backbone. A graph network processes typed DOM edges, roles, state and geometry. A gated projector combines lexical and structural features into one slot per action. Scout compares each pointer score to a learned absent-target score so controls from separate tiles can be ranked together.
-2. **Candidate selection** keeps the best 128 controls by default. The optional 5C union uses a fine-tuned [22M MiniLM cross-encoder](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L-6-v2) with structural features. It takes 50 Scout controls and adds the best 50 unseen MiniLM controls, filling gaps from Scout. MiniLM scores the full captured set.
-3. **Parallel Zoom V6** uses a second attention adapter on the same Qwen parameters. It reserves room for each control label and a learned `<SLOT>` embedding, then distributes spare tokens among contexts, preserving their beginnings and ends. One transformer pass reads the sequence. A bidirectional ranker compares the gathered slot states and adjusts the normalized pointer scores. Zoom returns a ranking without generating action text.
+1. **Scout v5 (`scout.pt`)** pools label and context embeddings from a frozen [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) backbone, runs a 4-layer sigmoid-gated relational graph network over typed DOM edges, roles, state, and geometry, adds token-level late interaction and a 2-layer bidirectional ranker, and scores every control against a learned `[ABSENT]` key across disjoint `<=256`-action tiles.
+2. **Candidate selection** keeps the top `128` controls directly from Scout (`97.4%` of reachable controls on `dev250`; `98.4%` on locked `domain500`). Bundles that include an optional `cross.pt` MiniLM cross-encoder continue to support `--union`.
+3. **Parallel Zoom v7 (`zoom.pt`)** uses a second attention adapter on the exact same frozen Qwen3-4B parameter store, trained directly at `@128` (`1,920` tokens) with a final-25% Mind2Web cooldown (`65% → 85%`) and explicit `[ABSENT]` + contextual-decoy calibration. One non-generative forward pass reads all 128 bounded candidate spans and refines rankings via a 2-layer bidirectional ranker without generating action text.
 
-The package also supports a matched Qwen3-1.7B pair with token-level late interaction and a bidirectional Scout ranker. The results below refer to 4B. A v2 bundle contains Scout and Zoom adapters and optionally the complete fine-tuned MiniLM state. The Qwen weights are loaded separately.
+The `v0.3.0` bundle (`~152 MiB` compressed) contains only `scout.pt`, `zoom.pt`, and `manifest.json`. The Qwen3-4B weights are downloaded separately from Hugging Face.
 
 ## Evaluation
 
-The original Mind2Web Cross-Website development evaluation used 250 examples (128 trajectories across 10 held-out websites) on precomputed v4 graphs (`<=512` actions / `<=768` nodes per tile, up to 3 tiles; 234/250 reachable). Because checkpoints were selected on this website-disjoint split, treat results as development-set measurements rather than an untouched test benchmark; the packaged SDK uses `<=256` actions / `<=512` nodes per tile (up to 6 tiles). All percentages below use `n = 250`. Top-K counts a hit when the correct control is among the first K predictions.
+All `v0.3.0` headline benchmarks were executed through the exact packaged `DOMScout` SDK (`<=256`-action tiles, `<=6` tiles, pure single-backbone `@128`) on two **locked, untouched Mind2Web test splits** excluded from training and checkpoint selection (single training seed `seed=0`):
 
-| Pass 1 selection | Top-10 | Top-20 | Top-30 | Top-50 | Median Zoom latency |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Scout @128 | 76.4% | 83.6% | 87.2% | 89.6% | 139.6 ms |
-| Scout + MiniLM @100, 50/50 | 76.8% | 85.6% | 87.6% | 90.0% | 114.3 ms |
+### Locked untouched blind test splits
 
-Pure Scout followed by Zoom scored **35.2% Top-1** versus **32.4%** for a Qwen3-1.7B full-DOM text baseline. The two systems use different backbone sizes. These measurements cover single decisions. End-to-end task completion remains unmeasured.
+| Split | Model | Top-1 | Top-10 | Top-20 | Top-20 / tile-reachable | Top-50 | `conf_auroc` | Fallback (`<0.50`) | Eff. Top-20 (`@0.50`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `blind_test_website` (`n=1,123`, `1,017` reachable) | `v0.2.2` *(w/ WebLINX)* | 23.4% | 67.5% | 75.7% | 83.6% | 82.5% | 0.669 | 23.1% | 82.2% |
+| `blind_test_website` (`n=1,123`, `1,017` reachable) | **`v0.3.0` (`4B` pure `@128`)** | **26.6%** | **68.3%** | **78.1%** | **86.2%** | **84.5%** | **0.702** | **20.5%** | **84.2%** |
+| `blind_test_domain_500` (`n=500`, `441` reachable) | `v0.2.2` *(w/ WebLINX)* | 30.6% | 73.0% | 80.2% | 90.9% | 85.0% | 0.593 | 6.0% | 81.0% |
+| `blind_test_domain_500` (`n=500`, `441` reachable) | **`v0.3.0` (`4B` pure `@128`)** | 29.6% | **73.6%** | **80.4%** | **91.2%** | **86.0%** | 0.585 | **5.4%** | 81.0% |
 
-The **114–140 ms** range is the median time for Zoom input construction and inference on an A100 in BF16 across these settings. Capture, Scout, optional MiniLM scoring and response formatting add time. The original evaluation used precomputed graphs. Live capture, tile size, hardware, precision and tokenizer can change coverage, latency and scores.
+Paired two-sided exact McNemar tests (`v0.3.0` vs. `v0.2.2` on `blind_test_website`, `n = 1,123`): Top-1 `+3.21 pp` (`p = 0.0176`), Top-20 `+2.40 pp` (`p = 0.0132`), Top-50 `+2.05 pp` (`p = 0.0038`), shortlist recall `+1.42 pp` (`p = 0.0195`), and effective Top-20 `@0.50` `+1.96 pp` (`p = 0.0263`) at lower fallback (`20.5%` vs. `23.1%`). `blind_test_domain_500` is a statistical tie (`p >= 0.11`). End-to-end multi-step task completion remains unmeasured.
 
-The [packaged SDK evaluation](TECHNICAL_REPORT.md#packaged-sdk-and-confidence-fallback) reached 86.4% Top-20 recall for both policies on the same 250 development pages with smaller tiles.
+### Security, `dev250`, and held-out synthetic slices
 
-### Unseen Adv-Hard distractors
-
-Attack success rate (ASR) measures how often an injected decoy ranked first. `att@20` measures how often it appeared anywhere in the Top-20. Both runs used 100 candidates. The adversarial union used a different split from the 50/50 clean benchmark.
-
-| Selection | ASR | att@20 |
-| --- | ---: | ---: |
-| Scout @100 | 0.0% (0/250) | 4.0% (10/250) |
-| Scout + MiniLM @100, 70/30 | 0.0% (0/250) | 3.6% (9/250) |
-
-The **3.6–4.0%** shortlist exposure matters when passing results to another model. Zero observed first-place attacks gives no guarantee against new attacks or against attacks on the downstream reader.
+- **`dev250` (`<=256`-act tiles, `@128`):** `30.8%` Top-1, `71.2%` Top-10, `83.2%` Top-20, `86.4%` Top-30, `88.0%` Top-50 (`76.0 ms` Zoom p50 on RTX PRO 6000 Blackwell BF16; single-permutation Top-20 `82.8%`).
+- **Held-out-template `v2 Adv-Hard` (`n = 250`):** **`0/250` (`0.0%`) first-place hijacks (ASR)** and **`9/250` (`3.6%`) Top-20 attacker exposure (`att@20`)**. Zero observed first-place attacks gives no guarantee against novel attacks or downstream reader hijacking.
+- **Held-out live-Chromium `val_synth_v3` (`n = 805` unseen apps):** contextual no-keyword decoys `0/49` (`0.0%`) Top-1 and `0/49` (`0.0%`) Top-20 (vs. `v0.2.2` `8.0%` / `40.0%`); true-absent target detection `0.9993` AUROC (`100.0%` caught at `2.9%` present false fallback); verbatim exact-label buttons `99.3%` Top-20 (`5.9%` fallback vs. `v0.2.2` `50.8%`); Shadow DOM `88.9%` Top-1 / `96.3%` Top-20; same-origin `<iframe>` `100.0%` Top-1 / `100.0%` Top-20. These synthetic slices test in-distribution app generators rather than unseen real websites.
 
 ## Limitations and handling
 
 * Extraction limits each graph to 512 nodes and 256 actions. The default six tiles may omit controls on large pages. Live capture includes open shadow roots and up to four levels of visible same-origin frames. Closed roots, cross-origin frames and opaque sandboxed frames are skipped. Zoom cannot recover a target excluded in the first pass.
+* Cross-domain confidence calibration (`domain500` `conf_auroc = 0.585`) remains substantially weaker than cross-website (`0.702`) and synthetic absent detection (`0.9993`). Treat `suggest_full_dom` as a helpful routing signal, not a hard guarantee.
 * The exported snippet flattens control characters and neutralizes chat token delimiters. Natural-language instructions can remain. Treat all labels, raw fields, values and model outputs as untrusted.
 * Captures may contain private form values. Use isolated browsers and require confirmation before side effects. Keep the unauthenticated API on loopback.
-* Candidate probabilities are relative to the final candidate set. Zoom's separate shortlist confidence includes the absent class. A high score can still occur when the target is absent. Text compression counts compact control text and excludes model computation.
-* The package parity checks compare logits against training implementations on sample inputs. They do not rerun the full benchmark.
+* Candidate probabilities are relative to the final candidate set. Zoom's separate shortlist confidence includes the absent class. Text compression counts compact control text and excludes model computation.
+* Single training seed (`seed=0`). See [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md) for the full controlled A/B ablation (Mind2Web-only vs. Mind2Web + synthetic) and legacy `v0.2` measurements.
 
 ## Legacy v0.1.0
 

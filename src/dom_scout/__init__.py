@@ -2,7 +2,7 @@
 
 from .types import Candidate, DOMNode, DOMSnapshot, ShortlistResult, StepResult
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"
 __all__ = [
     "Candidate", "DOMNode", "DOMSnapshot", "DOMScout", "HybridDOMAgent",
     "ShortlistResult", "StepResult", "__version__",

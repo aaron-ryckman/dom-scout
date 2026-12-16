@@ -82,7 +82,8 @@ def main(argv=None):
     fetch.add_argument("--out-dir", type=Path, required=True)
     fetch.add_argument("--sha256", help="Trusted archive digest (required for URLs)")
     fetch.add_argument("--variant", choices=("4b", "1.7b"), default="4b",
-                       help="Model size variant (4b flagship default, or 1.7b lightweight)")
+                       help="Model size variant (4b flagship default, or 1.7b legacy preview)")
+    fetch.add_argument("--release", help="Optional GitHub release tag (defaults to v<version>, e.g. v0.2.2)")
     doctor = commands.add_parser("doctor", help="Report dependencies, device and optional bundle hashes")
     doctor.add_argument("--weights-dir", type=Path)
     args = parser.parse_args(argv)
@@ -97,7 +98,7 @@ def main(argv=None):
             package_release(args.out_dir, variant=args.variant)
         elif args.command == "download-weights":
             result = {"weights_dir": str(download_weights(args.source, args.out_dir, args.sha256,
-                                                          variant=args.variant))}
+                                                          variant=args.variant, release=args.release))}
         elif args.command == "doctor":
             from .engine import resolve_device
 

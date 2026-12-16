@@ -176,3 +176,8 @@ def test_v2_disallowed_archive_members(tmp_path, extra):
     with pytest.raises(ValueError, match="archive member"):
         download_weights(archive.as_uri(), dest, sha256_file(archive))
     assert not list(dest.iterdir())
+
+
+def test_download_weights_release_tag_validation(tmp_path):
+    with pytest.raises(ValueError, match="Invalid release tag"):
+        download_weights("owner/repo", tmp_path / "out", release="../bad")
